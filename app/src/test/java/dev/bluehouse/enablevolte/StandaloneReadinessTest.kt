@@ -30,11 +30,13 @@ class StandaloneReadinessTest {
         simPlmn: String? = "26201",
         nrAvailable: Boolean? = null,
         endcAvailable: Boolean? = null,
+        serviceState: String? = null,
     ) = StandaloneInputs(
         inService = inService, dataRat = dataRat, nrState = nrState, servingNrBands = servingNrBands,
         visibleNrBands = visibleNrBands, nrAvailable = nrAvailable, endcAvailable = endcAvailable, gates = gates,
         carrierNsa = carrierNsa, carrierSa = carrierSa, voNrEnabled = voNrEnabled, imsRegistered = imsRegistered,
         imsTransport = "NR", rejectCause = rejectCause, registeredPlmn = registeredPlmn, simPlmn = simPlmn,
+        serviceState = serviceState,
     )
 
     private fun StandaloneReadiness.finding(titlePart: String) = findings.firstOrNull { it.title.contains(titlePart) }
@@ -179,5 +181,42 @@ class StandaloneReadinessTest {
         assertEquals("Standalone 5G check: ${result.headline}", lines.first())
         assertEquals(result.nextSteps.size, lines.count { it.startsWith("  Next ") })
         assertEquals(result.findings.size, lines.count { it.startsWith("  [") })
+    }
+
+    @Test
+    fun anUnreadableServiceStateIsNotReportedAsNoService() {
+        val result = StandaloneReadinessRules.evaluate(inputs(inService = false, dataRat = "Unknown", serviceState = "Unknown"))
+        assertEquals(StandaloneVerdict.UNKNOWN, result.verdict)
+        assertEquals("Could not read the service state", result.headline)
+        assertNotNull(result.finding("Service state not readable"))
+        assertTrue(result.nextSteps.first().contains("Copy diagnostics"))
+        assertFalse(result.fixableHere)
+    }
+
+    @Test
+    fun anUnreadableServiceStateWithAReadableDataTechnologyStillCountsAsConnected() {
+        val result = StandaloneReadinessRules.evaluate(
+            inputs(inService = false, dataRat = "LTE", nrState = 3, serviceState = "Unknown"),
+        )
+        assertEquals(StandaloneVerdict.NSA_CONNECTED, result.verdict)
+    }
+
+    @Test
+    fun aRadioThatIsOffAndEmergencyOnlyAreNamedApart() {
+        val off = StandaloneReadinessRules.evaluate(inputs(inService = false, serviceState = "Radio off"))
+        assertEquals(StandaloneVerdict.NO_SERVICE, off.verdict)
+        assertEquals("The radio is off", off.headline)
+        val emergency = StandaloneReadinessRules.evaluate(inputs(inService = false, serviceState = "Emergency only"))
+        assertEquals(StandaloneVerdict.NO_SERVICE, emergency.verdict)
+        assertEquals("Emergency calls only", emergency.headline)
+    }
+
+    @Test
+    fun outOfServiceAndAMissingServiceStateKeepTheOldWording() {
+        listOf("Out of service", null).forEach { state ->
+            val result = StandaloneReadinessRules.evaluate(inputs(inService = false, serviceState = state))
+            assertEquals(StandaloneVerdict.NO_SERVICE, result.verdict)
+            assertEquals("No cellular service", result.headline)
+        }
     }
 }

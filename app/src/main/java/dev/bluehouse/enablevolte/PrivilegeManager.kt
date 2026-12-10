@@ -11,6 +11,9 @@ import android.util.Log
 import com.topjohnwu.superuser.Shell
 import com.topjohnwu.superuser.ipc.RootService
 import rikka.shizuku.ShizukuBinderWrapper
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 enum class PrivilegeMode {
@@ -22,6 +25,7 @@ object PrivilegeManager {
     private const val TAG = "PrivilegeManager"
     private const val PREFS = "pixel_ims_privilege"
     private const val MODE = "mode"
+    private const val LAST_ROOT_FAILURE = "last_root_failure"
 
     @Volatile
     private var rootBridge: IPrivilegedService? = null
@@ -36,6 +40,27 @@ object PrivilegeManager {
     @Volatile
     var activeMode: PrivilegeMode = PrivilegeMode.SHIZUKU
         private set
+
+    /**
+     * Why the last attempt to start root failed, with the time, kept for the shared diagnostics.
+     * Cleared when root starts. A deliberate disconnect does not overwrite it. It is also written to
+     * disk, because MIUI and HyperOS end the app's process often and the failure is wanted afterwards.
+     */
+    @Volatile
+    private var rootFailure: String? = null
+
+    @Volatile
+    private var appContext: Context? = null
+
+    fun lastRootFailure(context: Context): String? =
+        rootFailure ?: context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(LAST_ROOT_FAILURE, null)
+
+    private fun rememberRootFailure(text: String?) {
+        rootFailure = text
+        val editor = appContext?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)?.edit() ?: return
+        if (text == null) editor.remove(LAST_ROOT_FAILURE) else editor.putString(LAST_ROOT_FAILURE, text)
+        editor.apply()
+    }
 
     fun selectedMode(context: Context): PrivilegeMode? =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -206,6 +231,7 @@ object PrivilegeManager {
         reapplyPersistedConfig: Boolean = true,
         result: (Boolean, String?) -> Unit,
     ) {
+        appContext = context.applicationContext
         val shouldStart = rootRequests.enqueue { connectionResult ->
             result(connectionResult.ready, connectionResult.error)
         }
@@ -241,6 +267,8 @@ object PrivilegeManager {
                         ready = false,
                         error = "Root shell could not start. Enable Superuser for Pixel IMS 5G in your root " +
                             "manager and retry. " + (opened.exceptionOrNull()?.message ?: "su did not return UID 0"),
+                        detail = opened.exceptionOrNull()?.let { DiagnosticsReport.brief(it, frames = 0) }
+                            ?: "a shell started but su did not return UID 0",
                     )
                     return@execute
                 }
@@ -343,7 +371,18 @@ object PrivilegeManager {
         }.start()
     }
 
-    private fun finishRootConnection(ready: Boolean, error: String?) {
+    private fun finishRootConnection(ready: Boolean, error: String?, detail: String? = null, record: Boolean = true) {
+        if (ready) {
+            rememberRootFailure(null)
+        } else if (record) {
+            rememberRootFailure(
+                listOfNotNull(
+                    SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()),
+                    error,
+                    detail?.let { "[$it]" },
+                ).joinToString(" "),
+            )
+        }
         if (!ready) {
             rootBridge = null
             rootConnection = null
@@ -357,7 +396,7 @@ object PrivilegeManager {
         rootConnection?.let { runCatching { RootService.unbind(it) } }
         rootConnection = null
         rootBridge = null
-        finishRootConnection(false, "Root service was disconnected")
+        finishRootConnection(false, "Root service was disconnected", record = false)
     }
 
     fun getPrivilegedWifiState(): Int =

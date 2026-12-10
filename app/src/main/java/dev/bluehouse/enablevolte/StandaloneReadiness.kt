@@ -31,6 +31,11 @@ data class StandaloneInputs(
     val rejectCause: Int?,
     val registeredPlmn: String?,
     val simPlmn: String?,
+    /**
+     * Android's word for the service state: "In service", "Out of service", "Emergency only", "Radio off" or
+     * "Unknown" when the phone would not say. Null leaves the decision to [inService].
+     */
+    val serviceState: String? = null,
 )
 
 enum class StandaloneVerdict {
@@ -82,6 +87,11 @@ data class StandaloneReadiness(
 
 object StandaloneReadinessRules {
     private const val NR_STATE_CONNECTED = 3
+    private const val SERVICE_UNREADABLE = "Unknown"
+    private val READABLE_DATA_RATS = setOf("NR", "LTE")
+    private const val UNREADABLE_SERVICE_SUMMARY =
+        "Android did not return the phone's service state, so 5G standalone cannot be judged yet. " +
+            "This is not the same as having no service."
 
     fun evaluate(input: StandaloneInputs): StandaloneReadiness {
         val carrier = CarrierProfiles.forNetworks(input.registeredPlmn, input.simPlmn)
@@ -89,8 +99,12 @@ object StandaloneReadinessRules {
         val nrClosed = readable.filter { !it.nrAllowed }
         val lteClosed = readable.filter { !it.lteAllowed }
         val phoneBlocksSa = !input.carrierSa || nrClosed.isNotEmpty()
+        val serviceUnreadable = input.serviceState.equals(SERVICE_UNREADABLE, ignoreCase = true)
+        // An unreadable service state with a readable data technology still shows the phone is connected.
+        val connected = input.inService || (serviceUnreadable && input.dataRat in READABLE_DATA_RATS)
         val verdict = when {
-            !input.inService -> StandaloneVerdict.NO_SERVICE
+            !connected && serviceUnreadable -> StandaloneVerdict.UNKNOWN
+            !connected -> StandaloneVerdict.NO_SERVICE
             input.dataRat == "NR" -> StandaloneVerdict.SA_CONNECTED
             input.dataRat == "LTE" && input.nrState == NR_STATE_CONNECTED -> StandaloneVerdict.NSA_CONNECTED
             phoneBlocksSa -> StandaloneVerdict.PHONE_BLOCKS_SA
@@ -99,6 +113,15 @@ object StandaloneReadinessRules {
         }
 
         val findings = buildList {
+            if (serviceUnreadable) {
+                add(
+                    StandaloneFinding(
+                        FindingTone.WARNING,
+                        "Service state not readable",
+                        "Android returned nothing for the phone's service state, so the rest is read without it.",
+                    ),
+                )
+            }
             add(
                 if (input.carrierSa) {
                     StandaloneFinding(FindingTone.GOOD, "Carrier settings allow SA", "The carrier configuration lists 5G standalone.")
@@ -209,13 +232,13 @@ object StandaloneReadinessRules {
             carrier?.let { add(StandaloneFinding(FindingTone.INFO, "${it.name} network", it.networkNote)) }
         }
 
-        val (headline, summary) = headlineAndSummary(verdict, input, phoneBlocksSa, nrClosed)
+        val (headline, summary) = headlineAndSummary(verdict, input, phoneBlocksSa, nrClosed, serviceUnreadable)
         return StandaloneReadiness(
             verdict = verdict,
             headline = headline,
             summary = summary,
             findings = findings,
-            nextSteps = nextSteps(verdict),
+            nextSteps = nextSteps(verdict, serviceUnreadable),
             carrier = carrier,
             phoneBlocksSa = phoneBlocksSa,
         )
@@ -226,6 +249,7 @@ object StandaloneReadinessRules {
         input: StandaloneInputs,
         phoneBlocksSa: Boolean,
         nrClosed: List<NrGate>,
+        serviceUnreadable: Boolean,
     ): Pair<String, String> {
         val rest = "what is left is coverage, the modem's carrier profile or the network's own device rules"
         val servingBands = input.servingNrBands.joinToString(" · ") { "n$it" }
@@ -242,15 +266,30 @@ object StandaloneReadinessRules {
                 } else {
                     "5G is running on a 4G anchor. Every setting on the phone allows standalone, so $rest."
                 }
-            StandaloneVerdict.NO_SERVICE -> "No cellular service" to
-                "Check the SIM and that the radio is on before looking at 5G."
+            StandaloneVerdict.NO_SERVICE -> when (input.serviceState?.lowercase()) {
+                "radio off" -> "The radio is off" to "Airplane mode is on, or the radio was switched off. Turn it back on first."
+                "emergency only" -> "Emergency calls only" to
+                    "The SIM is not registered on the network. Check that it is active and not locked."
+                else -> "No cellular service" to "Check the SIM and that the radio is on before looking at 5G."
+            }
             StandaloneVerdict.PHONE_BLOCKS_SA -> "The phone is blocking 5G standalone" to
                 "$blockers. Fix 5G opens these."
             StandaloneVerdict.PHONE_OPEN_NOT_ON_SA -> "Phone side is open, not on standalone yet" to
                 "The phone is on ${input.dataRat} and every setting on it allows standalone 5G, so $rest."
-            StandaloneVerdict.UNKNOWN -> "Standalone 5G state unknown" to
-                "The phone did not report which technology its data uses."
+            StandaloneVerdict.UNKNOWN -> if (serviceUnreadable) {
+                "Could not read the service state" to UNREADABLE_SERVICE_SUMMARY
+            } else {
+                "Standalone 5G state unknown" to "The phone did not report which technology its data uses."
+            }
         }
+    }
+
+    private fun nextSteps(verdict: StandaloneVerdict, serviceUnreadable: Boolean): List<String> = when {
+        serviceUnreadable && verdict == StandaloneVerdict.UNKNOWN -> listOf(
+            "On Home, tap Copy diagnostics and send it: it records the exact reason the state could not be read.",
+            "Check that the SIM is active and the radio is on, then run this check again.",
+        )
+        else -> nextSteps(verdict)
     }
 
     private fun nextSteps(verdict: StandaloneVerdict): List<String> = when (verdict) {

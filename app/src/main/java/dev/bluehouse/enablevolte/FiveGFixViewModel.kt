@@ -1,6 +1,7 @@
 package dev.bluehouse.enablevolte
 
 import android.app.Application
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -99,7 +100,11 @@ class FiveGFixViewModel(
     }
 
     private suspend fun readStandalone(): StandaloneReadiness? =
-        withContext(Dispatchers.IO) { runCatching { moder.getStandaloneReadiness(plmn) }.getOrNull() }
+        withContext(Dispatchers.IO) {
+            runCatching { moder.getStandaloneReadiness(plmn) }
+                .onFailure { Log.w(TAG, "Standalone 5G check failed", it) }
+                .getOrNull()
+        }
 
     /** Reads the live state again without changing anything. */
     fun checkStandalone() {
@@ -130,7 +135,13 @@ class FiveGFixViewModel(
         _state.value = _state.value.copy(busy = action)
         work = viewModelScope.launch {
             val lines = withContext(Dispatchers.IO) {
-                runCatching { perform(action) }.getOrElse { listOf("Stopped: ${it.message ?: "the phone refused the change"}") }
+                runCatching { perform(action) }.getOrElse {
+                    Log.w(TAG, "Fix 5G action $action failed", it)
+                    listOf(
+                        "Stopped: ${it.message ?: "the phone refused the change"}",
+                        "(${it.javaClass.name}. Copy diagnostics on Home has the details.)",
+                    )
+                }
             }
             _state.value = _state.value.copy(busy = null, outcome = lines)
             if (action != FiveGFixAction.REBOOT) reload()
@@ -168,11 +179,17 @@ class FiveGFixViewModel(
             FiveGFixAction.AUTO -> {
                 val tensor = device.hasTensorModemTools
                 val result = moder.applyFiveGSettings(openNetworkTypes = !tensor)
-                lines += "VoLTE: ${onOff(result.volte)}"
-                result.vonr?.let { lines += "VoNR: ${onOff(it)}" }
-                lines += "5G (NSA + SA): ${onOff(result.nrModes)}"
+                if (!result.readable) {
+                    val answer = result.configKeys?.let { "it answered with $it settings" } ?: "the read failed"
+                    lines += "The phone's carrier configuration could not be read back ($answer). " +
+                        "The lines below say what could not be read, not what failed to apply."
+                }
+                lines += "VoLTE: ${onOff(result.volte, result.readable)}"
+                result.vonr?.let { lines += "VoNR: ${onOff(it, result.readable)}" }
+                lines += "5G (NSA + SA): ${onOff(result.nrModes, result.readable)}"
                 result.networkTypesOpen?.let { lines += "5G in the network-type policy: ${onOff(it)}" }
-                lines += "LTE+ icon: ${onOff(result.ltePlusIcon)}"
+                lines += "LTE+ icon: ${if (result.readable) onOff(result.ltePlusIcon) else UNREADABLE}"
+                result.overrideNote?.let { lines += "How the change was sent: $it" }
                 if (tensor) {
                     lines += "LTE+ carrier aggregation: " + when (result.lteCa) {
                         true -> "on"
@@ -244,9 +261,15 @@ class FiveGFixViewModel(
         _state.value = _state.value.copy(rebootNeeded = true)
     }
 
-    private fun onOff(value: Boolean) = if (value) "on" else "could not be confirmed"
+    private fun onOff(value: Boolean, readable: Boolean = true) = when {
+        value -> "on"
+        readable -> "still off after the change"
+        else -> UNREADABLE
+    }
 
     companion object {
+        private const val TAG = "FiveGFix"
+        private const val UNREADABLE = "could not be read back"
         private const val REATTACH_OFF_SECONDS = 10
         private const val STANDALONE_FOLLOW_UP =
             "The modem needs a few seconds, or a re-attach, to register with the new settings. " +

@@ -58,6 +58,21 @@ The release APKs linked at the top of the README are built from the upstream pro
 4. Tap **Re-attach (airplane mode, 10 s)**, wait a few seconds, then tap **Check SA now**.
 5. Read the **5G standalone (SA)** row and its details. The Telekom note appears there when the SIM or the network is a Telekom one.
 
+### When something does not work: Copy diagnostics
+
+On Home, **Copy diagnostics** builds a report and copies it. Paste it straight into the chat where you are asking for help, or use **Share diagnostics** to send it from the share sheet. It takes a few seconds; if root is installed it can take up to 20, because it also runs a **root test** and your root manager may show a prompt.
+
+The root test is for the case where Root mode says it cannot create a shell. It runs `su` as an ordinary process, without the app's own root start-up, and says which of these it is:
+
+- **su works** - root itself is fine; the app's own error is in the "Last root start-up error" line.
+- **no su reachable** - the phone is not rooted, root is hidden, or the manager has not authorised the app yet. KernelSU and APatch hide `su` from apps that are not on their Superuser list: allow **Pixel IMS 5G Preview** there and try again.
+- **su refused the app** - allow it in the manager's Superuser list.
+- **no answer** - Magisk shows a prompt on screen. On Xiaomi and HyperOS allow **Display pop-up windows while running in the background** for the Magisk app, or allow the app in Magisk's Superuser tab first.
+
+The report holds the phone and ROM, the SIM's carrier and PLMN, the live radio state (service state, data technology, NR state, IMS, reject cause, raw service state), the allowed-network-type masks, the carrier settings that decide 5G and VoNR, the last attempts to change them and which route each took, Shizuku and root status, the radio-related system properties and this app's own warnings and errors. Each part is read separately: one that cannot be read says why, and the rest is still there.
+
+It does not read the phone number, IMSI, ICCID, IMEI, serial number, cell IDs or tracking areas. IP and MAC addresses and long numbers that arrive inside raw Android text are masked. Read it before you send it anyway: the carrier and operator names, the band and channel numbers and the time are in it.
+
 ### MIUI and HyperOS: settings after a restart
 
 Root settings are saved and re-applied after a reboot by a boot receiver. MIUI and HyperOS can stop an app from starting after a boot. The Setup check **Settings after a restart** has an **Open Autostart settings** button for this. Allow Autostart for the app and set its battery saver to **No restrictions**. The app cannot read these switches, so the check stays "unknown" and never blocks anything.
@@ -80,6 +95,8 @@ Root settings are saved and re-applied after a reboot by a boot receiver. MIUI a
 | Settings vanish after a reboot | Allow Autostart and set the battery saver to No restrictions, then run Fix 5G again |
 | IMS is not registered | Restart IMS from the SIM page, or check the VoLTE row in Setup. VoNR and VoLTE calls need IMS |
 | Airplane re-attach fails | Root is needed. The app restores airplane mode if the change fails half way |
+| Root mode says it cannot create a shell | Tap **Copy diagnostics** and read the "Root test" part: it says whether `su` is missing, refusing the app or waiting on a prompt, and names the switch to change |
+| Fix 5G says "could not be read back" | The carrier configuration answered with nothing, so the settings can be neither confirmed nor ruled out. Copy diagnostics shows how the change was sent and what Android said |
 
 ## Field-test checklist
 

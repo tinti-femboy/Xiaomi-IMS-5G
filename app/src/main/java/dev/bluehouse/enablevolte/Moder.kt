@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Build.VERSION_CODES
 import android.os.Bundle
 import android.os.Looper
+import android.os.SystemClock
 import android.os.IInterface
 import android.os.IBinder
 import android.os.Parcel
@@ -144,6 +145,13 @@ private fun settlePause(millis: Long) = Thread.sleep(millis)
 
 /** How long a background caller waits for the Shizuku broker to report its result. */
 private const val BROKER_TIMEOUT_SECONDS = 5L
+
+/** On phones other than Pixels, how often and how long to wait before the read-back is called unconfirmed. */
+private const val READ_BACK_RETRIES = 3
+private const val READ_BACK_PAUSE_MS = 700L
+private const val SHOWS_CHANGE_READS = 3
+private const val SHOWS_CHANGE_PAUSE_MS = 500L
+private const val TRACE_NOTE_ENTRIES = 4
 
 class CarrierModer(
     private val context: Context,
@@ -384,7 +392,20 @@ class SubscriptionModer(
         val lteCa: Boolean?,
         /** Whether the user and carrier network-type masks now allow 5G; null when they were left alone. */
         val networkTypesOpen: Boolean? = null,
-    )
+        /**
+         * How many settings the carrier configuration returned on read-back. Null means the read failed and 0 an
+         * empty answer: either way the read-back says nothing about whether the change applied.
+         */
+        val configKeys: Int? = null,
+        /** How the change was sent, for example "broker: FAILED; direct: returned without error". */
+        val overrideNote: String? = null,
+    ) {
+        /** The carrier configuration answered with real content, so a "false" above means off, not unreadable. */
+        val readable: Boolean get() = (configKeys ?: 0) > 0
+
+        /** Everything this change set reads back as set. */
+        val settled: Boolean get() = volte && vonr != false && nrModes
+    }
 
     /**
      * The Android half of "Fix 5G": VoLTE, VoNR, the LTE+ icon, LTE carrier aggregation and
@@ -415,14 +436,34 @@ class SubscriptionModer(
         val ca = if (getTensorLteCaEnabled() == true) true else setTensorLteCaEnabled(true)
         restartIMSRegistration()
         settlePause(750)
-        return FiveGSettingsResult(
+        fun readBack() = FiveGSettingsResult(
             volte = isVoLteConfigEnabled,
             vonr = if (vonrSupported) isVoNrConfigEnabled else null,
             nrModes = nrAvailabilityIndex == 3,
             ltePlusIcon = !getBooleanValue(CarrierConfigManager.KEY_HIDE_LTE_PLUS_DATA_ICON_BOOL),
             lteCa = ca,
             networkTypesOpen = networkTypesOpen,
+            configKeys = readConfigKeyCount(),
         )
+        var result = readBack()
+        if (!DeviceProfiles.current.isTensorPixel) {
+            // Some ROMs publish an override a moment later: ask again before calling it unconfirmed.
+            for (attempt in 1..READ_BACK_RETRIES) {
+                if (result.settled) break
+                settlePause(READ_BACK_PAUSE_MS)
+                result = readBack()
+            }
+        }
+        val sent = OverrideTrace.recent(context, subscriptionId).takeLast(TRACE_NOTE_ENTRIES)
+        return result.copy(overrideNote = sent.takeIf { it.isNotEmpty() }?.joinToString("; ") { it.display() })
+    }
+
+    /** How many settings the carrier configuration returns, or null when it cannot be read; 0 is an empty answer. */
+    private fun readConfigKeyCount(): Int? = try {
+        readConfigSnapshot()?.size()
+    } catch (error: Throwable) {
+        OverrideTrace.record(context, subscriptionId, "read-back", "FAILED", DiagnosticsReport.brief(error, frames = 2))
+        null
     }
 
     /**
@@ -485,6 +526,7 @@ class SubscriptionModer(
                 rejectCause = radio.registrationRejectCause,
                 registeredPlmn = radio.registeredPlmn?.takeIf { it.isNotBlank() } ?: radio.operatorNumeric.ifBlank { null },
                 simPlmn = simPlmn,
+                serviceState = radio.serviceState,
             ),
         )
     }
@@ -1691,7 +1733,7 @@ class SubscriptionModer(
         }
     }
 
-    private fun overrideConfigUsingBroker(bundle: Bundle?) {
+    private fun overrideConfigUsingBroker(bundle: Bundle?, failOnTimeout: Boolean = false) {
         if (PrivilegeManager.activeMode == PrivilegeMode.ROOT) {
             overrideConfigDirectly(bundle)
             return
@@ -1740,25 +1782,78 @@ class SubscriptionModer(
         if (Looper.myLooper() != Looper.getMainLooper()) {
             if (!finished.await(BROKER_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 Log.w(TAG, "Broker did not report back within ${BROKER_TIMEOUT_SECONDS}s")
+                if (failOnTimeout) {
+                    throw IllegalStateException("The Shizuku broker did not report back within ${BROKER_TIMEOUT_SECONDS}s")
+                }
             }
             brokerError.get()?.let { throw IllegalStateException(it) }
         }
     }
 
-    private fun overrideConfig(bundle: Bundle?) {
-        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-        val cal = Calendar.getInstance()
-        val securityPatchDate = sdf.parse(Build.VERSION.SECURITY_PATCH)
-        if (securityPatchDate == null) {
-            this.overrideConfigDirectly(bundle)
-        } else {
-            cal.time = securityPatchDate
-            if (cal.get(Calendar.YEAR) > 2025 || (cal.get(Calendar.YEAR) == 2025 && cal.get(Calendar.MONTH) >= 9)) {
-                this.overrideConfigUsingBroker(bundle)
-            } else {
-                this.overrideConfigDirectly(bundle)
+    private enum class OverrideRoute(val label: String) {
+        /** The carrier-config service called as the shell user. */
+        DIRECT("direct"),
+
+        /** An instrumentation started through the shell user, which makes the call from inside this app. */
+        BROKER("broker"),
+    }
+
+    /** Pixels with a 2025-10 or later security patch need the broker; the date is a rule learned on Pixels. */
+    private fun brokerPreferred(): Boolean {
+        val patch = runCatching { SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(Build.VERSION.SECURITY_PATCH) }.getOrNull()
+            ?: return false
+        val calendar = Calendar.getInstance().apply { time = patch }
+        return calendar.get(Calendar.YEAR) > 2025 || (calendar.get(Calendar.YEAR) == 2025 && calendar.get(Calendar.MONTH) >= 9)
+    }
+
+    /** Sends the change one way and records how it ended. Returns the failure, or null when the call returned normally. */
+    private fun tryRoute(route: OverrideRoute, bundle: Bundle?, failOnTimeout: Boolean): Throwable? {
+        val started = SystemClock.elapsedRealtime()
+        return try {
+            when (route) {
+                OverrideRoute.DIRECT -> overrideConfigDirectly(bundle)
+                OverrideRoute.BROKER -> overrideConfigUsingBroker(bundle, failOnTimeout)
             }
+            val tookMs = SystemClock.elapsedRealtime() - started
+            OverrideTrace.record(context, subscriptionId, route.label, "returned without error", "$tookMs ms")
+            null
+        } catch (error: Throwable) {
+            OverrideTrace.record(context, subscriptionId, route.label, "FAILED", DiagnosticsReport.brief(error, frames = 2))
+            error
         }
+    }
+
+    /** Whether the carrier configuration now shows a boolean this change set. Unreadable counts as not shown. */
+    private fun showsChange(delta: Bundle?): Boolean {
+        val key = delta?.keySet()?.firstOrNull { delta.get(it) is Boolean } ?: return true
+        val expected = delta.getBoolean(key)
+        for (attempt in 1..SHOWS_CHANGE_READS) {
+            val config = runCatching { readConfigSnapshot() }.getOrNull()
+            if (config != null && config.containsKey(key) && config.getBoolean(key) == expected) return true
+            if (attempt < SHOWS_CHANGE_READS) settlePause(SHOWS_CHANGE_PAUSE_MS)
+        }
+        return false
+    }
+
+    private fun overrideConfig(bundle: Bundle?) {
+        val first = if (brokerPreferred()) OverrideRoute.BROKER else OverrideRoute.DIRECT
+        if (DeviceProfiles.current.isTensorPixel || PrivilegeManager.activeMode == PrivilegeMode.ROOT) {
+            // Pixels and root keep the route they always used; the attempt is only recorded.
+            tryRoute(first, bundle, failOnTimeout = false)?.let { throw it }
+            return
+        }
+        // On other phones the route is a guess made from the security-patch date, so a failure on one tries the other.
+        val second = if (first == OverrideRoute.BROKER) OverrideRoute.DIRECT else OverrideRoute.BROKER
+        val firstError = tryRoute(first, bundle?.let { Bundle(it) }, failOnTimeout = true)
+        if (firstError == null && showsChange(bundle)) return
+        val secondError = tryRoute(second, bundle?.let { Bundle(it) }, failOnTimeout = true)
+        if (firstError == null || secondError == null) return
+        throw IllegalStateException(
+            "Android did not take the carrier-settings change by either route. " +
+                "${first.label}: ${DiagnosticsReport.brief(firstError, frames = 0)}. " +
+                "${second.label}: ${DiagnosticsReport.brief(secondError, frames = 0)}",
+            firstError,
+        )
     }
 
     private fun publishBundle(

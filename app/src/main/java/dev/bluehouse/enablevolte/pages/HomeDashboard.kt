@@ -70,6 +70,10 @@ internal fun HomeDashboard(
     fixContent: (@Composable () -> Unit)? = null,
     /** The phone, so the modem-patch tile can say plainly when the patches are not for it. */
     device: DeviceProfile? = null,
+    /** Build a diagnostics report and copy it / open the share sheet; the rows are hidden when these are null. */
+    onCopyDiagnostics: (() -> Unit)? = null,
+    onShareDiagnostics: (() -> Unit)? = null,
+    diagnosticsBusy: Boolean = false,
 ) {
     val actions = LocalAppActions.current
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -249,6 +253,30 @@ internal fun HomeDashboard(
                 onClick = { onNavigate("network/diagnostics") },
                 leading = { IconTile(AppIcons.Insights, IosColors.indigo) },
             ) { Chevron() }
+            if (onCopyDiagnostics != null) {
+                IconRowDivider()
+                ListRow(
+                    if (diagnosticsBusy) "Collecting diagnostics…" else "Copy diagnostics",
+                    subtitle = if (diagnosticsBusy) {
+                        "Up to 20 seconds: it also tests root, and your root manager may ask"
+                    } else {
+                        "Copies a report to paste into the chat. Tests root access too. No phone number, IMSI or cell IDs."
+                    },
+                    onClick = if (diagnosticsBusy) null else onCopyDiagnostics,
+                    leading = { IconTile(AppIcons.Bug, IosColors.orange) },
+                ) {
+                    if (diagnosticsBusy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Chevron()
+                }
+            }
+            if (onShareDiagnostics != null) {
+                IconRowDivider()
+                ListRow(
+                    "Share diagnostics",
+                    subtitle = "The same report, through the share sheet",
+                    onClick = if (diagnosticsBusy) null else onShareDiagnostics,
+                    leading = { IconTile(AppIcons.Share, IosColors.blue) },
+                ) { Chevron() }
+            }
             IconRowDivider()
             ListRow(
                 "Fund this project",

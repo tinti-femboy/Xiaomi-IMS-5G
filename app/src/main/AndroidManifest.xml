@@ -17,6 +17,15 @@
         <package android:name="app.grapheneos.apps" />
         <package android:name="app.vanadium.browser" />
         <package android:name="app.vanadium.webview" />
+        <!-- Which root manager is installed, shown in the shared diagnostics. Visibility only, no access. -->
+        <package android:name="com.topjohnwu.magisk" />
+        <package android:name="io.github.vvb2060.magisk" />
+        <package android:name="io.github.huskydg.magisk" />
+        <package android:name="me.weishu.kernelsu" />
+        <package android:name="com.rifsxd.ksunext" />
+        <package android:name="com.sukisu.ultra" />
+        <package android:name="me.bmax.apatch" />
+        <package android:name="moe.shizuku.privileged.api" />
     </queries>
 
     <instrumentation

@@ -2,12 +2,15 @@ package dev.bluehouse.enablevolte.pages
 
 import android.app.Application
 import android.telephony.SubscriptionInfo
+import android.widget.Toast
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
 import dev.bluehouse.enablevolte.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import dev.bluehouse.enablevolte.components.RegionalPatchCard
 import dev.bluehouse.enablevolte.components.FiveGFixCard
 
@@ -44,6 +47,25 @@ fun SetupPage(subscriptions: List<SubscriptionInfo>, navController: NavControlle
             patchVm?.refresh()
         }
     }
+    val scope = rememberCoroutineScope()
+    var collecting by remember { mutableStateOf(false) }
+    // Builds the report off the main thread, then hands it to [deliver]. It never throws: a failure is the report.
+    val runDiagnostics: ((android.content.Context, String) -> Unit) -> Unit = { deliver ->
+        if (!collecting) {
+            collecting = true
+            scope.launch {
+                val report = try {
+                    DiagnosticsCollector.collect(context, subscriptions, subscription?.subscriptionId)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Throwable) {
+                    "Pixel IMS 5G diagnostics could not be built: ${DiagnosticsReport.brief(error)}"
+                }
+                collecting = false
+                deliver(context, report)
+            }
+        }
+    }
     var seenPatch by remember(subscription?.subscriptionId) { mutableStateOf<RegionalModemPatchStatus?>(null) }
     LaunchedEffect(patchUi?.status) {
         val current = patchUi?.status ?: return@LaunchedEffect
@@ -70,6 +92,14 @@ fun SetupPage(subscriptions: List<SubscriptionInfo>, navController: NavControlle
             }
         },
         device = device,
+        onCopyDiagnostics = {
+            runDiagnostics { ctx, report ->
+                DiagnosticsActions.copy(ctx, report)
+                Toast.makeText(ctx, DiagnosticsActions.copiedMessage(report), Toast.LENGTH_LONG).show()
+            }
+        },
+        onShareDiagnostics = { runDiagnostics { ctx, report -> DiagnosticsActions.share(ctx, report) } },
+        diagnosticsBusy = collecting,
         fixContent = fixVm?.let { vm ->
             {
                 FiveGFixCard(vm, subscription?.carrierName?.toString().orEmpty())
