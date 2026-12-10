@@ -18,15 +18,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.bluehouse.enablevolte.BandReport
+import dev.bluehouse.enablevolte.FindingTone
 import dev.bluehouse.enablevolte.FiveGFixAction
 import dev.bluehouse.enablevolte.FiveGFixUiState
 import dev.bluehouse.enablevolte.FiveGFixViewModel
 import dev.bluehouse.enablevolte.FiveGFixPlanner
 import dev.bluehouse.enablevolte.ShizukuFiveGNote
 import dev.bluehouse.enablevolte.ReadinessRules
+import dev.bluehouse.enablevolte.StandaloneReadiness
+import dev.bluehouse.enablevolte.StandaloneVerdict
 import dev.bluehouse.enablevolte.ui.theme.IosType
 
 /** "Fix 5G on this device": the verdict, the one-tap fix and the manual patch options. */
@@ -39,6 +44,7 @@ fun FiveGFixCard(viewModel: FiveGFixViewModel, carrierName: String) {
         onRequest = viewModel::request,
         onRefresh = viewModel::refresh,
         onDismiss = viewModel::dismissOutcome,
+        onCheckStandalone = viewModel::checkStandalone,
     )
     ui.confirming?.let { action ->
         AlertDialog(
@@ -53,6 +59,23 @@ fun FiveGFixCard(viewModel: FiveGFixViewModel, carrierName: String) {
 
 @Composable
 internal fun FiveGFixContent(
+    ui: FiveGFixUiState,
+    carrierName: String,
+    onRequest: (FiveGFixAction) -> Unit,
+    onRefresh: () -> Unit,
+    onDismiss: () -> Unit,
+    onCheckStandalone: () -> Unit,
+) {
+    // The patches and band reports below belong to Tensor Pixels; any other phone gets the standalone-5G view.
+    if (ui.device.hasTensorModemTools) {
+        TensorFixContent(ui, carrierName, onRequest, onRefresh, onDismiss)
+    } else {
+        StandaloneFixContent(ui, carrierName, onRequest, onDismiss, onCheckStandalone)
+    }
+}
+
+@Composable
+private fun TensorFixContent(
     ui: FiveGFixUiState,
     carrierName: String,
     onRequest: (FiveGFixAction) -> Unit,
@@ -175,6 +198,140 @@ internal fun FiveGFixContent(
     }
 }
 
+/**
+ * Fix 5G on a phone that is not a Tensor Pixel (for example a Xiaomi 12): no modem patches, only the
+ * Android-side settings, plus a live check of whether the phone is on 5G standalone and, if not, why.
+ */
+@Composable
+private fun StandaloneFixContent(
+    ui: FiveGFixUiState,
+    carrierName: String,
+    onRequest: (FiveGFixAction) -> Unit,
+    onDismiss: () -> Unit,
+    onCheckStandalone: () -> Unit,
+) {
+    var showDetails by rememberSaveable { mutableStateOf(false) }
+    val sa = ui.standalone
+    val busy = ui.busy != null
+    val network = listOfNotNull(carrierName.ifBlank { null }, ui.plmn?.let { "${it.take(3)}-${it.drop(3)}" }).joinToString(" · ")
+    val (pillText, pillTone) = standalonePill(sa, ui.loading)
+
+    HeroCard(
+        title = when {
+            ui.loading -> "Reading the live 5G state…"
+            sa != null -> sa.headline
+            else -> "Fix 5G settings"
+        },
+        eyebrow = "Fix 5G · ${ui.device.displayName}" + if (network.isNotBlank()) " · $network" else "",
+        body = when {
+            ui.loading -> "Checking what this SIM and the modem report."
+            sa != null -> sa.summary
+            else -> "The live 5G state could not be read. Fix 5G still applies the settings. " +
+                FiveGFixPlanner.shizukuMessage(ShizukuFiveGNote.NOT_TENSOR)
+        },
+        footnote = "Standalone 5G needs the phone, its modem profile and the network to agree. This app opens the phone side only.",
+    ) {
+        Spacer(Modifier.size(8.dp))
+        PrimaryPillButton(
+            text = when (ui.busy) {
+                FiveGFixAction.AUTO -> "Fixing 5G…"
+                null -> "Fix 5G on this device"
+                else -> "Working…"
+            },
+            onClick = { onRequest(FiveGFixAction.AUTO) },
+            enabled = !busy && !ui.loading && ui.plmn != null,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.size(6.dp))
+        TonalPillButton(
+            if (ui.checkingStandalone) "Checking…" else "Check SA now",
+            onCheckStandalone,
+            Modifier.fillMaxWidth(),
+            enabled = !busy && !ui.loading && !ui.checkingStandalone,
+        )
+        if (ui.rootMode) {
+            Spacer(Modifier.size(6.dp))
+            TonalPillButton(
+                if (ui.busy == FiveGFixAction.REATTACH) "Re-attaching…" else "Re-attach (airplane mode, 10 s)",
+                { onRequest(FiveGFixAction.REATTACH) },
+                Modifier.fillMaxWidth(),
+                enabled = !busy && !ui.loading,
+            )
+        }
+    }
+
+    if (ui.outcome.isNotEmpty()) {
+        NoteBox(ui.outcome.joinToString("\n"), if (ui.outcome.any { it.startsWith("Stopped") }) StatusTone.DANGER else StatusTone.ACCENT)
+        TonalPillButton("Dismiss", onDismiss, small = true)
+    }
+
+    GroupCard {
+        ListRow(
+            "Carrier settings",
+            subtitle = "VoLTE, VoNR, LTE+ icon and 5G NSA + SA for this SIM. Works with root or Shizuku.",
+            leading = { IconTile(AppIcons.SettingsSuggest, IosColors.blue) },
+        ) { StatusPill("Always", StatusTone.ACCENT) }
+        IconRowDivider()
+        ListRow(
+            "5G standalone (SA)",
+            subtitle = if (sa == null) "Not read yet" else if (showDetails) "Hide the checks" else "Tap for the checks and what to do next",
+            leading = { IconTile(AppIcons.SignalCellularAlt, IosColors.green) },
+            onClick = if (sa != null) ({ showDetails = !showDetails }) else null,
+        ) {
+            if (ui.checkingStandalone) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            } else {
+                StatusPill(pillText, pillTone)
+            }
+        }
+        IconRowDivider()
+        ListRow(
+            "Modem patches",
+            subtitle = "The carrier database and 5G band patches are for Google Tensor Pixels. " +
+                "${ui.device.modem.label} modems keep their own carrier profile.",
+            leading = { IconTile(AppIcons.Memory, IosColors.gray) },
+        ) { StatusPill("Not used", StatusTone.NEUTRAL) }
+    }
+
+    if (showDetails && sa != null) StandaloneDetails(sa)
+}
+
+private fun standalonePill(sa: StandaloneReadiness?, loading: Boolean): Pair<String, StatusTone> = when {
+    loading || sa == null -> "Unknown" to StatusTone.NEUTRAL
+    else -> when (sa.verdict) {
+        StandaloneVerdict.SA_CONNECTED -> "Connected" to StatusTone.SUCCESS
+        StandaloneVerdict.NSA_CONNECTED -> "NSA only" to StatusTone.WARNING
+        StandaloneVerdict.NO_SERVICE -> "No service" to StatusTone.DANGER
+        StandaloneVerdict.PHONE_BLOCKS_SA -> "Blocked" to StatusTone.DANGER
+        StandaloneVerdict.PHONE_OPEN_NOT_ON_SA -> "Not on SA" to StatusTone.WARNING
+        StandaloneVerdict.UNKNOWN -> "Unknown" to StatusTone.NEUTRAL
+    }
+}
+
+@Composable
+private fun StandaloneDetails(sa: StandaloneReadiness) {
+    ContentCard {
+        sa.findings.forEach { finding ->
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Top) {
+                when (finding.tone) {
+                    FindingTone.GOOD -> StatusPill("OK", StatusTone.SUCCESS)
+                    FindingTone.WARNING -> StatusPill("Check", StatusTone.WARNING)
+                    FindingTone.BAD -> StatusPill("Blocked", StatusTone.DANGER)
+                    FindingTone.INFO -> StatusPill("Info", StatusTone.NEUTRAL)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(finding.title, style = IosType.Subhead)
+                    Text(finding.detail, style = IosType.Footnote, color = IosColors.secondaryLabel)
+                }
+            }
+        }
+        Text("Next steps", style = IosType.Subhead.copy(fontWeight = FontWeight.SemiBold), modifier = Modifier.padding(top = 6.dp))
+        sa.nextSteps.forEachIndexed { index, step ->
+            Text("${index + 1}. $step", style = IosType.Footnote, color = IosColors.secondaryLabel)
+        }
+    }
+}
+
 @Composable
 private fun ManualPatches(ui: FiveGFixUiState, onRequest: (FiveGFixAction) -> Unit, onRefresh: () -> Unit) {
     val busy = ui.busy != null || !ui.rootMode
@@ -243,11 +400,13 @@ private fun confirmTitle(action: FiveGFixAction) = when (action) {
     FiveGFixAction.REMOVE_CARRIER_PATCH -> "Remove the carrier database fix?"
     FiveGFixAction.REMOVE_CAPABILITY_PATCH -> "Remove the 5G band patch?"
     FiveGFixAction.REBOOT -> "Reboot now?"
+    FiveGFixAction.REATTACH -> "Re-attach to the network?"
 }
 
 private fun confirmButton(action: FiveGFixAction) = when (action) {
     FiveGFixAction.AUTO -> "Fix 5G"
     FiveGFixAction.REBOOT -> "Reboot"
+    FiveGFixAction.REATTACH -> "Re-attach"
     FiveGFixAction.REMOVE_CARRIER_PATCH, FiveGFixAction.REMOVE_CAPABILITY_PATCH -> "Remove"
     else -> "Install"
 }
@@ -257,6 +416,12 @@ private fun confirmText(action: FiveGFixAction, ui: FiveGFixUiState): String {
     val country = ui.plmn?.take(3) ?: "this SIM's country"
     return when (action) {
         FiveGFixAction.AUTO -> buildString {
+            if (!ui.device.hasTensorModemTools) {
+                append("This turns on VoLTE, VoNR, the LTE+ icon and 5G NSA + SA for this SIM, ")
+                append("and adds 5G to the network-type policy only if it is missing there. ")
+                append("It changes nothing in the modem. Undo in Controls restores the previous network-type and 5G settings.")
+                return@buildString
+            }
             append("This turns on VoLTE, VoNR, the LTE+ icon, LTE+ and 5G NSA + SA for this SIM. Undo in Controls restores the previous settings.")
             if (ui.rootMode && plan != null) {
                 if (plan.needsCarrierPatch) append("\n\nIt also installs the original carrier database fix.")
@@ -275,5 +440,8 @@ private fun confirmText(action: FiveGFixAction, ui: FiveGFixUiState): String {
         FiveGFixAction.REMOVE_CARRIER_PATCH -> "The stock carrier database returns after the next reboot."
         FiveGFixAction.REMOVE_CAPABILITY_PATCH -> "The stock capability table returns after the next reboot."
         FiveGFixAction.REBOOT -> "The phone restarts now so the modem loads the patches. Save anything open first."
+        FiveGFixAction.REATTACH ->
+            "Turns airplane mode on for 10 seconds and off again so the modem registers with the new settings. " +
+                "Calls and data stop for that time. If it fails half way, the app turns airplane mode off again."
     }
 }

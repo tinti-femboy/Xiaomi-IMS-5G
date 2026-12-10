@@ -10,6 +10,17 @@ The app uses Android telephony Binder interfaces through either a libsu root ser
 
 Root manager permission remains a prerequisite. KernelSU, KernelSU Next, Magisk and APatch policy and firmware behavior must be checked on the actual device; build success alone does not establish runtime compatibility on every configuration.
 
+## Device profiles
+
+`DeviceProfiles` reads `Build` once and returns a `DeviceProfile`: the device family (Tensor Pixel, Xiaomi, other) and the modem family (Shannon, Qualcomm, MediaTek, unknown). Tensor detection is still the codename list and nothing else. Xiaomi is the brand Xiaomi, Redmi or POCO, and Qualcomm is a Qualcomm SoC or `qcom` hardware.
+
+- The Tensor-only tools sit behind `hasTensorModemTools`: the `cfg.db` and UE-capability patches, the Shizuku regional-limit warning and the Tensor modem checks in Setup.
+- The Samsung OEM RIL node used for LTE+ CA is queried only where `mayHaveSamsungOemRil` is true: a Shannon or an unknown modem.
+- `StandaloneReadinessRules` is pure Kotlin. It turns live readings (data technology, NR state, allowed-network-type masks, carrier NR availability, VoNR, IMS, reject cause, NR bands) into a verdict, findings and next steps, with an operator note from `CarrierProfiles`.
+- The root service's write allow-list is the same six properties as before. The read-only property filter for diagnostics now lives in `RadioPropertyFilter` and also lists Xiaomi ROM and Qualcomm IMS property names.
+
+See the [Xiaomi guide](docs/xiaomi-5g-sa.md) for what is and is not covered.
+
 ## Regional modem database
 
 The installer validates the current Tensor `cfg.db`, patches a copy and runs integrity checks before staging a reversible module. It does not write modem NV/EFS or spoof country identifiers.

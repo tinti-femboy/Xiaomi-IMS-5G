@@ -25,6 +25,9 @@ enum class FixAction {
     INSTALL_MODEM_PATCH,
     RESTART_IMS,
     OPEN_EXPERT,
+
+    /** Xiaomi MIUI/HyperOS: opens the Autostart / battery screens so the settings come back after a restart. */
+    OPEN_AUTOSTART,
 }
 
 /**
@@ -234,7 +237,23 @@ class SetupViewModel(
             )
         }
 
-        if (rootMode) {
+        val device = DeviceProfiles.current
+        if (!device.hasTensorModemTools) {
+            // The cfg.db patch is Tensor-only, so there is no patch check here. On a Xiaomi the thing that decides
+            // whether the settings are still there after a restart is the ROM's Autostart switch, which cannot be read.
+            if (device.isXiaomi) {
+                out += ReadinessCheck(
+                    id = "autostart",
+                    title = "Settings after a restart",
+                    detail = "MIUI and HyperOS can stop this app from starting after a reboot, so Fix 5G's settings would be gone again. " +
+                        "Allow Autostart for this app and set its battery saver to No restrictions. This app cannot read those switches.",
+                    status = CheckStatus.UNKNOWN,
+                    fix = FixAction.OPEN_AUTOSTART,
+                    fixLabel = "Open Autostart settings",
+                    blocking = false,
+                )
+            }
+        } else if (rootMode) {
             val patch = runCatching { PrivilegeManager.getRegionalModemPatchStatus() }.getOrNull()
             out += ReadinessCheck(
                 id = "patch",

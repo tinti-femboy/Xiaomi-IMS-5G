@@ -38,6 +38,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
+import dev.bluehouse.enablevolte.DeviceProfiles
 import dev.bluehouse.enablevolte.components.BottomBarSpacer
 import dev.bluehouse.enablevolte.ui.theme.NumericSmallTextStyle
 import dev.bluehouse.enablevolte.components.statusToneColor
@@ -432,7 +433,10 @@ fun Bands(
             Column(Modifier.weight(1f)) { RadioProfileChoice(stringResource(R.string.force_sa), radioMode == 2, !easyMode) { setProfile(2) } }
         }
 
-        ClickablePropertyView(label = stringResource(R.string.tensor_lte_ca), value = caStatus)
+        // Samsung's OEM radio node: a phone with another vendor's modem has nothing to show here.
+        if (DeviceProfiles.current.mayHaveSamsungOemRil) {
+            ClickablePropertyView(label = stringResource(R.string.tensor_lte_ca), value = caStatus)
+        }
         ClickablePropertyView(label = stringResource(R.string.serving_radio), value = servingBands)
         ClickablePropertyView(label = stringResource(R.string.detected_bands), value = visibleBands)
         ClickablePropertyView(label = stringResource(R.string.nr_attach_status), value = nrAttachStatus)
@@ -556,15 +560,18 @@ fun Bands(
                             ),
                         )
                     }
-                    Text(
-                        stringResource(R.string.shizuku_modem_patch_limit),
-                        color = MaterialTheme.colorScheme.error,
-                    )
+                    if (DeviceProfiles.current.hasTensorModemTools) {
+                        Text(
+                            stringResource(R.string.shizuku_modem_patch_limit),
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                 }
             }
         }
 
-        if (rootGranted) {
+        // The regional modem patch is a Tensor cfg.db patch; other phones have nothing to install here.
+        if (rootGranted && DeviceProfiles.current.hasTensorModemTools) {
             HeaderText(text = stringResource(R.string.regional_modem_patch))
             RegionalPatchCard(viewModel<dev.bluehouse.enablevolte.RegionalPatchViewModel>(key = "regional-patch"), compactWhenActive = false)
         }

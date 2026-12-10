@@ -332,12 +332,24 @@ object FieldTestReporter {
         val slowSampleCount = samples.count { it.captureDurationMs >= SAMPLE_INTERVAL_MS }
         val captureDurations = samples.map { it.captureDurationMs.toInt() }
         val osDistribution = OsDistributionDetector.detect(context)
+        val deviceProfile = DeviceProfiles.current
+        val standalone = if (deviceProfile.hasTensorModemTools) {
+            null
+        } else {
+            runCatching { moder.standaloneReadinessFrom(radios.last(), moder.getRootForceReport(radios.last()), homePlmn) }.getOrNull()
+        }
 
         return buildString {
             appendLine("Pixel IMS 5G field-test report")
             appendLine("Created: $created")
             appendLine("App version: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
+            if (!deviceProfile.hasTensorModemTools) {
+                appendLine(
+                    "Device family: ${deviceProfile.family.label}; modem: ${deviceProfile.modem.label}; " +
+                        "SoC: ${deviceProfile.socLabel.ifBlank { "unknown" }}",
+                )
+            }
             appendLine("Android: ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT}")
             appendLine("OS distribution: ${osDistribution.name}")
             appendLine("OS detection evidence: ${osDistribution.evidence}")
@@ -408,7 +420,7 @@ object FieldTestReporter {
             appendLine("VoNR enabled: $voNrEnabled")
             appendLine("Show VoWiFi icon: $showVoWifiIcon")
             appendLine("Hide LTE+ icon: $hideLtePlusIcon")
-            appendLine("Tensor CA node: ${tensorCa ?: "unavailable"}")
+            if (deviceProfile.mayHaveSamsungOemRil) appendLine("Tensor CA node: ${tensorCa ?: "unavailable"}")
             appendLine("NR dual connectivity enabled: ${nrDualConnectivity ?: "unavailable"}")
             appendLine("Radio HAL EN-DC control capability: ${nrHalCapability ?: "unavailable"}")
             appendLine(
@@ -467,6 +479,11 @@ object FieldTestReporter {
                 if (!rootVoWifi?.failureReason.isNullOrBlank()) {
                     appendLine("  recent modem-wide failure=${rootVoWifi?.failureReason}")
                 }
+            }
+            if (!deviceProfile.hasTensorModemTools) {
+                appendLine()
+                appendLine("STANDALONE 5G (last sample)")
+                (standalone?.toReportLines() ?: listOf("Standalone 5G check: could not be read")).forEach { appendLine(it) }
             }
             appendLine()
             appendLine("TWO-MINUTE OBSERVATION")

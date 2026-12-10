@@ -17,7 +17,9 @@ fun SetupPage(subscriptions: List<SubscriptionInfo>, navController: NavControlle
     val context = LocalContext.current
     var selectedId by rememberSaveable { mutableIntStateOf(-1) }
     val subscription = subscriptions.firstOrNull { it.subscriptionId == selectedId } ?: subscriptions.firstOrNull()
-    val patchVm: RegionalPatchViewModel? = if (rootGranted) viewModel(key = "regional-patch") else null
+    val device = DeviceProfiles.current
+    // The regional modem patch is a Tensor cfg.db patch: other phones do not get its card.
+    val patchVm: RegionalPatchViewModel? = if (rootGranted && device.hasTensorModemTools) viewModel(key = "regional-patch") else null
     val patchUi = patchVm?.state?.collectAsState()?.value
     val setupVm: SetupViewModel? = subscription?.let {
         viewModel(key = "setup-${it.subscriptionId}",
@@ -63,9 +65,11 @@ fun SetupPage(subscriptions: List<SubscriptionInfo>, navController: NavControlle
                 FixAction.OPEN_BANDS -> navController.navigate("bands/${subscription?.subscriptionId}")
                 FixAction.OPEN_EXPERT -> navController.navigate("config/${subscription?.subscriptionId}")
                 FixAction.INSTALL_MODEM_PATCH -> patchVm?.requestConfirmation(RegionalPatchAction.INSTALL)
+                FixAction.OPEN_AUTOSTART -> XiaomiSettings.openAutostart(context)
                 else -> setupVm?.applyFix(check.fix)
             }
         },
+        device = device,
         fixContent = fixVm?.let { vm ->
             {
                 FiveGFixCard(vm, subscription?.carrierName?.toString().orEmpty())

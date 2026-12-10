@@ -280,7 +280,8 @@ fun PixelIMSApp(
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(selectedPrivilegeMode, osDistribution.name) {
-        if (selectedPrivilegeMode == PrivilegeMode.SHIZUKU.name) {
+        // The warning is about Tensor's cfg.db, which other phones do not have.
+        if (selectedPrivilegeMode == PrivilegeMode.SHIZUKU.name && DeviceProfiles.current.hasTensorModemTools) {
             val warningKey = "regional_warning_${Build.VERSION.INCREMENTAL}_${osDistribution.name}"
             val preferences = context.getSharedPreferences("pixel_ims_notices", Context.MODE_PRIVATE)
             if (!preferences.getBoolean(warningKey, false)) {

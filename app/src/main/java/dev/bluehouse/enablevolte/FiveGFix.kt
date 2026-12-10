@@ -82,6 +82,9 @@ enum class BandReport {
     FIX_PENDING_REBOOT,
     /** Could not be read (no root, unreadable table). */
     UNKNOWN,
+
+    /** Not a Tensor modem: there is no capability table here to read or patch. */
+    NOT_APPLICABLE,
 }
 
 data class FiveGPlan(
@@ -107,6 +110,9 @@ enum class ShizukuFiveGNote {
     ROOT_TO_CHECK,
     /** A device this app does not know. */
     UNKNOWN_DEVICE,
+
+    /** Not a Tensor Pixel (for example a Xiaomi): the modem patches do not apply, only the Android-side settings. */
+    NOT_TENSOR,
 }
 
 object FiveGFixPlanner {
@@ -133,6 +139,10 @@ object FiveGFixPlanner {
         }
     }
 
+    /** Same as [shizukuNote] by codename, but phones that are not Tensor Pixels get [ShizukuFiveGNote.NOT_TENSOR]. */
+    fun shizukuNote(profile: DeviceProfile, plmn: String?): ShizukuFiveGNote =
+        if (profile.hasTensorModemTools) shizukuNote(profile.codename, plmn) else ShizukuFiveGNote.NOT_TENSOR
+
     fun shizukuMessage(note: ShizukuFiveGNote): String = when (note) {
         ShizukuFiveGNote.SETTINGS_ENOUGH ->
             "Shizuku is enough for 5G on this phone: its modem reports its own 5G bands, so Fix 5G's carrier settings do the work. " +
@@ -145,6 +155,9 @@ object FiveGFixPlanner {
                 "on your network; only root can check the modem's table and install the 5G band patch."
         ShizukuFiveGNote.UNKNOWN_DEVICE ->
             "Fix 5G applies the carrier settings with Shizuku. Checking the modem and installing its patches needs root."
+        ShizukuFiveGNote.NOT_TENSOR ->
+            "The modem patches in this app are for Google Tensor Pixels. On this phone Fix 5G applies the Android-side 5G " +
+                "settings, which Shizuku can do. The modem's own carrier profile is out of this app's reach."
     }
 
     fun reportFor(status: CapabilityPatchStatus?, plmn: String?): BandReport {
@@ -193,6 +206,7 @@ object FiveGFixPlanner {
                     "This phone does not tell the tower it has 5G bands on this network. The 5G band patch is verified only in Sri Lanka, so for your country it is offered as a manual option."
             }
             BandReport.UNKNOWN -> "The modem's capability table could not be checked. Root access is needed to read it."
+            BandReport.NOT_APPLICABLE -> notApplicableExplanation(null)
         }
         return FiveGPlan(
             report = report,
@@ -202,5 +216,38 @@ object FiveGFixPlanner {
             capabilityValidated = validated,
             explanation = explanation,
         )
+    }
+
+    /**
+     * Like [plan], but a phone without a Tensor modem gets a plan with no patches: the cfg.db
+     * database and the capability table that the patches change exist only on Tensor Pixels.
+     */
+    fun plan(
+        profile: DeviceProfile,
+        capability: CapabilityPatchStatus?,
+        carrier: RegionalModemPatchStatus?,
+        plmn: String?,
+    ): FiveGPlan {
+        if (profile.hasTensorModemTools) return plan(capability, carrier, plmn)
+        return FiveGPlan(
+            report = BandReport.NOT_APPLICABLE,
+            needsCarrierPatch = false,
+            needsCapabilityPatch = false,
+            capabilityMcc = null,
+            capabilityValidated = false,
+            explanation = notApplicableExplanation(profile),
+        )
+    }
+
+    private fun notApplicableExplanation(profile: DeviceProfile?): String {
+        val why = when {
+            profile == null || profile.modem == ModemFamily.UNKNOWN ->
+                "This phone is not one of the Tensor Pixels the modem patches were validated on, so they are not offered."
+            else ->
+                "This ${profile.modem.label} phone has no Tensor carrier database or 5G capability table, " +
+                    "so the modem patches do not apply."
+        }
+        return "$why Its 5G bands and modes come from the modem's own carrier profile, which this app can neither read nor change. " +
+            "Fix 5G opens the Android-side settings; whether the network then grants standalone 5G is up to that profile and the operator."
     }
 }

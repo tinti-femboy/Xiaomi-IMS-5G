@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.bluehouse.enablevolte.BuildConfig
 import dev.bluehouse.enablevolte.CheckStatus
+import dev.bluehouse.enablevolte.DeviceProfile
 import dev.bluehouse.enablevolte.FixAction
 import dev.bluehouse.enablevolte.ReadinessCheck
 import dev.bluehouse.enablevolte.SetupState
@@ -67,6 +68,8 @@ internal fun HomeDashboard(
     onFix: (ReadinessCheck) -> Unit,
     patchContent: (@Composable () -> Unit)? = null,
     fixContent: (@Composable () -> Unit)? = null,
+    /** The phone, so the modem-patch tile can say plainly when the patches are not for it. */
+    device: DeviceProfile? = null,
 ) {
     val actions = LocalAppActions.current
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -167,20 +170,30 @@ internal fun HomeDashboard(
                 },
                 Modifier.weight(1f),
             )
-            HomeTile(
-                "Modem compatibility",
-                when {
-                    ui.loading -> "Checking"
-                    patch?.status == CheckStatus.PASS -> "Patch mounted"
-                    patch == null -> "Not reported"
-                    accessMode == "Shizuku" -> "Root required"
-                    patch.status == CheckStatus.UNKNOWN -> "Not reported"
-                    else -> "Check below"
-                },
-                "Separate from 5G connection",
-                if (patch?.status == CheckStatus.PASS) StatusTone.SUCCESS else StatusTone.NEUTRAL,
-                Modifier.weight(1f),
-            )
+            if (device != null && !device.hasTensorModemTools) {
+                HomeTile(
+                    "This phone",
+                    device.displayName,
+                    listOf(device.modem.label, device.socLabel).filter { it.isNotBlank() }.joinToString(" · ") + " · no modem patches",
+                    StatusTone.NEUTRAL,
+                    Modifier.weight(1f),
+                )
+            } else {
+                HomeTile(
+                    "Modem compatibility",
+                    when {
+                        ui.loading -> "Checking"
+                        patch?.status == CheckStatus.PASS -> "Patch mounted"
+                        patch == null -> "Not reported"
+                        accessMode == "Shizuku" -> "Root required"
+                        patch.status == CheckStatus.UNKNOWN -> "Not reported"
+                        else -> "Check below"
+                    },
+                    "Separate from 5G connection",
+                    if (patch?.status == CheckStatus.PASS) StatusTone.SUCCESS else StatusTone.NEUTRAL,
+                    Modifier.weight(1f),
+                )
+            }
         }
         ui.note?.let { note ->
             NoteBox(note, StatusTone.ACCENT)

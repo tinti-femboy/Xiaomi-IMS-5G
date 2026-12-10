@@ -1542,13 +1542,8 @@ class PrivilegedService : RootService() {
         private const val MODEM_LOG_TOTAL_LIMIT = 512L * 1024 * 1024
         private const val KSUD = "/data/adb/ksud"
         private const val APD = "/data/adb/apd"
-        private val TENSOR_DEVICES = setOf(
-            "oriole", "raven", "bluejay",
-            "panther", "cheetah", "lynx", "tangorpro", "felix",
-            "shiba", "husky", "akita",
-            "tokay", "caiman", "komodo", "comet", "tegu",
-            "frankel", "mustang", "blazer", "rango", "stallion",
-        )
+        // The cfg.db and UE capability patches only exist on Tensor Pixels; every other phone is refused.
+        private val TENSOR_DEVICES = DeviceProfiles.TENSOR_DEVICES
 
         private val DIAGNOSTIC_COMMANDS = mapOf(
             "physical-live" to arrayOf("/system/bin/dumpsys", "telephony.registry"),
@@ -1572,12 +1567,7 @@ class PrivilegedService : RootService() {
         )
         private val IPV4 = Regex("\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b")
         private val IPV6 = Regex("\\b(?:[0-9a-fA-F]{1,4}:){2,}[0-9a-fA-F:]{0,39}\\b")
-        private val RADIO_PROPERTY = Regex(
-            "(?i)^\\[(?:gsm\\.(?:operator|sim\\.operator)\\.(?:numeric|iso-country)|" +
-                "gsm\\.version\\.baseband|persist\\.(?:radio|vendor\\.radio|vendor\\.ril|vendor\\.modem)\\.|" +
-                "ro\\.(?:baseband|build\\.expect\\.baseband|carrier|vendor\\.config\\.build_carrier)|" +
-                "vendor\\.ril\\.(?:modem\\.cfg|sim)\\.carrier_id|vendor\\.radio\\.|ril\\.)",
-        )
+        private val RADIO_PROPERTY = RadioPropertyFilter.RADIO_PROPERTY
         private val CARRIER_CONFIG_DIAGNOSTIC = Regex(
             "(?i)5g|\\bnr[_ -]|endc|en-dc|dcnr|vonr|volte|wfc|wifi.?call|ims|" +
                 "carrier.?id|subscription|sub.?id|config.?package|lte.?plus|lte_ca|" +

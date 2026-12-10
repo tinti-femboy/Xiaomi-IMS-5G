@@ -114,4 +114,52 @@ class FiveGFixPlannerTest {
         assertEquals("IN_GEN", status.sims.single().liveProfile)
         assertEquals(BandReport.FIXED_BY_PATCH, FiveGFixPlanner.reportFor(status, "41302"))
     }
+
+    private val cupid = DeviceProfiles.detect(DeviceFacts("Xiaomi", "Xiaomi", "cupid", "2201123G", "qcom", "QTI", "SM8450"))
+    private val mustang = DeviceProfiles.detect(
+        DeviceFacts("Google", "google", "mustang", "Pixel 10 Pro XL", "mustang", "Google", "Tensor G5"),
+    )
+
+    @Test
+    fun aXiaomiGetsNoModemPatchesEvenWhenTheStatusWouldAskForThem() {
+        // The same status that sends a Pixel 10 for both patches.
+        val plan = FiveGFixPlanner.plan(cupid, capability(), carrier(), "26201")
+        assertEquals(BandReport.NOT_APPLICABLE, plan.report)
+        assertFalse(plan.needsCapabilityPatch)
+        assertFalse(plan.needsCarrierPatch)
+        assertNull(plan.capabilityMcc)
+        assertFalse(plan.capabilityValidated)
+        assertTrue(plan.explanation.contains("Qualcomm"))
+        assertFalse(plan.explanation.contains("Pixel"))
+    }
+
+    @Test
+    fun aPhoneWithAnUnknownModemIsDescribedWithoutNamingOne() {
+        val unknown = DeviceProfiles.detect(DeviceFacts("", "", "", "", "", "", ""))
+        val plan = FiveGFixPlanner.plan(unknown, capability(), carrier(), "26201")
+        assertEquals(BandReport.NOT_APPLICABLE, plan.report)
+        assertTrue(plan.explanation.startsWith("This phone is not one of the Tensor Pixels"))
+        assertFalse(plan.explanation.contains("Qualcomm"))
+    }
+
+    @Test
+    fun aTensorPixelPlansExactlyAsBeforeThroughTheProfileOverload() {
+        assertEquals(
+            FiveGFixPlanner.plan(capability(), carrier(), "41302"),
+            FiveGFixPlanner.plan(mustang, capability(), carrier(), "41302"),
+        )
+        assertEquals(
+            FiveGFixPlanner.plan(CapabilityPatchStatus.unavailable("no root"), null, "41302"),
+            FiveGFixPlanner.plan(mustang, CapabilityPatchStatus.unavailable("no root"), null, "41302"),
+        )
+    }
+
+    @Test
+    fun shizukuNoteByProfileSeparatesTensorFromOtherPhones() {
+        assertEquals(ShizukuFiveGNote.NOT_TENSOR, FiveGFixPlanner.shizukuNote(cupid, "26201"))
+        assertEquals(ShizukuFiveGNote.NEEDS_ROOT_FOR_5G_BANDS, FiveGFixPlanner.shizukuNote(mustang, "41302"))
+        val message = FiveGFixPlanner.shizukuMessage(ShizukuFiveGNote.NOT_TENSOR)
+        assertTrue(message.contains("Android-side"))
+        assertFalse(message.contains("Pixel 10"))
+    }
 }

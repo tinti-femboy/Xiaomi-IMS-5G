@@ -22,6 +22,9 @@ enum class FiveGFixAction {
     REMOVE_CARRIER_PATCH,
     REMOVE_CAPABILITY_PATCH,
     REBOOT,
+
+    /** Airplane mode for a few seconds so the modem registers again with the new settings (root only). */
+    REATTACH,
 }
 
 data class FiveGFixUiState(
@@ -29,9 +32,13 @@ data class FiveGFixUiState(
     val busy: FiveGFixAction? = null,
     val rootMode: Boolean = false,
     val plmn: String? = null,
+    val device: DeviceProfile = DeviceProfiles.current,
     val capability: CapabilityPatchStatus? = null,
     val carrier: RegionalModemPatchStatus? = null,
     val plan: FiveGPlan? = null,
+    /** The standalone-5G check; read only on phones that are not Tensor Pixels. */
+    val standalone: StandaloneReadiness? = null,
+    val checkingStandalone: Boolean = false,
     val confirming: FiveGFixAction? = null,
     /** Result lines of the last run, kept until dismissed. */
     val outcome: List<String> = emptyList(),
@@ -39,8 +46,10 @@ data class FiveGFixUiState(
 )
 
 /**
- * Runs "Fix 5G on this device": first reads whether the phone tells the tower its 5G bands,
- * then applies the carrier settings and only the modem patches this phone needs.
+ * Runs "Fix 5G on this device": on a Tensor Pixel it first reads whether the phone tells the tower
+ * its 5G bands, then applies the carrier settings and only the modem patches that phone needs. On
+ * any other phone there are no modem patches: it applies the Android-side settings and reads
+ * whether the phone ends up on 5G standalone.
  */
 class FiveGFixViewModel(
     application: Application,
@@ -49,7 +58,8 @@ class FiveGFixViewModel(
     private val allPlmns: List<String>,
 ) : AndroidViewModel(application) {
     private val moder = SubscriptionModer(application, subId)
-    private val _state = MutableStateFlow(FiveGFixUiState(plmn = plmn))
+    private val device = DeviceProfiles.current
+    private val _state = MutableStateFlow(FiveGFixUiState(plmn = plmn, device = device))
     val state: StateFlow<FiveGFixUiState> = _state.asStateFlow()
     private var work: Job? = null
 
@@ -68,21 +78,37 @@ class FiveGFixViewModel(
         _state.value = _state.value.copy(loading = _state.value.plan == null)
         val root = rootReady()
         val (capability, carrier) = withContext(Dispatchers.IO) {
-            if (root) {
+            // The modem files these read exist only on Tensor Pixels.
+            if (root && device.hasTensorModemTools) {
                 PrivilegeManager.getCapabilityPatchStatus(allPlmns.ifEmpty { listOfNotNull(plmn) }) to
                     PrivilegeManager.getRegionalModemPatchStatus()
             } else {
                 null to null
             }
         }
+        val standalone = if (device.hasTensorModemTools) null else readStandalone()
         _state.value = _state.value.copy(
             loading = false,
             rootMode = root,
             capability = capability,
             carrier = carrier,
-            plan = FiveGFixPlanner.plan(capability, carrier, plmn),
+            plan = FiveGFixPlanner.plan(device, capability, carrier, plmn),
+            standalone = standalone,
             rebootNeeded = _state.value.rebootNeeded || capability?.rebootRequired == true || carrier?.rebootRequired == true,
         )
+    }
+
+    private suspend fun readStandalone(): StandaloneReadiness? =
+        withContext(Dispatchers.IO) { runCatching { moder.getStandaloneReadiness(plmn) }.getOrNull() }
+
+    /** Reads the live state again without changing anything. */
+    fun checkStandalone() {
+        if (device.hasTensorModemTools || _state.value.checkingStandalone) return
+        _state.value = _state.value.copy(checkingStandalone = true)
+        viewModelScope.launch {
+            val result = readStandalone()
+            _state.value = _state.value.copy(checkingStandalone = false, standalone = result)
+        }
     }
 
     fun request(action: FiveGFixAction) {
@@ -140,18 +166,28 @@ class FiveGFixViewModel(
         }
         when (action) {
             FiveGFixAction.AUTO -> {
-                val result = moder.applyFiveGSettings()
+                val tensor = device.hasTensorModemTools
+                val result = moder.applyFiveGSettings(openNetworkTypes = !tensor)
                 lines += "VoLTE: ${onOff(result.volte)}"
                 result.vonr?.let { lines += "VoNR: ${onOff(it)}" }
                 lines += "5G (NSA + SA): ${onOff(result.nrModes)}"
+                result.networkTypesOpen?.let { lines += "5G in the network-type policy: ${onOff(it)}" }
                 lines += "LTE+ icon: ${onOff(result.ltePlusIcon)}"
-                lines += "LTE+ carrier aggregation: " + when (result.lteCa) {
-                    true -> "on"
-                    false -> "the modem refused it"
-                    null -> "not reported by this modem"
+                if (tensor) {
+                    lines += "LTE+ carrier aggregation: " + when (result.lteCa) {
+                        true -> "on"
+                        false -> "the modem refused it"
+                        null -> "not reported by this modem"
+                    }
                 }
                 if (!rootReady()) {
-                    lines += FiveGFixPlanner.shizukuMessage(FiveGFixPlanner.shizukuNote(android.os.Build.DEVICE, plmn))
+                    lines += FiveGFixPlanner.shizukuMessage(FiveGFixPlanner.shizukuNote(device, plmn))
+                    if (!tensor) lines += STANDALONE_FOLLOW_UP
+                    return lines
+                }
+                if (!tensor) {
+                    lines += FiveGFixPlanner.plan(device, null, null, plmn).explanation
+                    lines += STANDALONE_FOLLOW_UP
                     return lines
                 }
                 val plan = FiveGFixPlanner.plan(
@@ -188,6 +224,15 @@ class FiveGFixViewModel(
                 CarrierModer(getApplication()).reboot("Pixel IMS 5G: load modem patches")
                 lines += "Rebooting…"
             }
+            FiveGFixAction.REATTACH -> {
+                val cycle = org.json.JSONObject(PrivilegeManager.cycleAirplaneMode(REATTACH_OFF_SECONDS))
+                lines += if (cycle.optBoolean("ok")) {
+                    "Airplane mode was on for $REATTACH_OFF_SECONDS seconds and is off again. " +
+                        "Give the phone a few seconds to register, then check standalone 5G."
+                } else {
+                    "Stopped: ${cycle.optString("message", "the phone refused the airplane-mode change")}"
+                }
+            }
         }
         if (_state.value.rebootNeeded && action != FiveGFixAction.REBOOT) {
             lines += "Reboot to finish: the modem reads these files only when it starts."
@@ -202,6 +247,11 @@ class FiveGFixViewModel(
     private fun onOff(value: Boolean) = if (value) "on" else "could not be confirmed"
 
     companion object {
+        private const val REATTACH_OFF_SECONDS = 10
+        private const val STANDALONE_FOLLOW_UP =
+            "The modem needs a few seconds, or a re-attach, to register with the new settings. " +
+                "Standalone 5G is checked below; use Check SA now to repeat it."
+
         fun factory(application: Application, subId: Int, plmn: String?, allPlmns: List<String>): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")

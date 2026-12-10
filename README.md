@@ -2,6 +2,8 @@
 
 IMS controls, radio configuration and live network diagnostics for Google Tensor Pixel phones, with **Root** and **Shizuku** backends.
 
+> **This fork adds experimental root support for Xiaomi phones with a Qualcomm modem**, aimed at the Xiaomi 12 ("cupid") on Telekom Deutschland 5G+. It has not been run on that phone yet, and Telekom decides which phones get standalone 5G. Read [Xiaomi 12 (cupid) and Telekom 5G+](docs/xiaomi-5g-sa.md) first. The download and release links below belong to the upstream project and do not include this work.
+
 [**Download 2.3.2**](https://github.com/barrylk/Pixel-IMS-5G/releases/download/v2.3.2/Pixel-IMS-5G-v2.3.2.apk) · [Release notes](https://github.com/barrylk/Pixel-IMS-5G/releases/tag/v2.3.2) · [**Root & 5G guide**](https://barrylk.github.io/pixel-ims-5g-guide/) · [Install and update guide](docs/release-guide.md) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/barrylk/Pixel-IMS-5G/issues)
 
 <p align="center">
@@ -49,6 +51,8 @@ The app targets Tensor Pixels from Pixel 6 through Pixel 10 and includes support
 | --- | --- |
 | Root: Magisk, KernelSU / KernelSU Next, or APatch | Supported IMS and radio controls, privileged diagnostics, and regional modem patch installation through the module manager |
 | Shizuku | Supported Android-side IMS and radio configuration and diagnostics; cannot install or mount the vendor modem database |
+
+On a Xiaomi or other Qualcomm phone the Tensor modem patches are not offered; Fix 5G applies the Android-side settings and a standalone-5G check reports what is left. See the [Xiaomi guide](docs/xiaomi-5g-sa.md).
 
 KernelSU users must grant Superuser access to Pixel IMS 5G. This app's single-file modem module does not require a mounting metamodule. Band and radio requests still depend on what the firmware exposes and accepts.
 
@@ -120,6 +124,7 @@ Build with **JDK 17**, Android SDK **36**, build tools **36.0.0** and the full A
 
 - [Build and signing instructions](docs/building.md)
 - [Install, update and APK verification](docs/release-guide.md)
+- [Xiaomi 12 (cupid) and Telekom 5G+ standalone](docs/xiaomi-5g-sa.md)
 - [Complete changelog](CHANGELOG.md)
 - [2.2.6 source reconciliation and validation](docs/release-2.2.6-provenance.md)
 - [Technical overview](PIXEL_IMS_5G.md)

@@ -382,14 +382,17 @@ class SubscriptionModer(
         val nrModes: Boolean,
         val ltePlusIcon: Boolean,
         val lteCa: Boolean?,
+        /** Whether the user and carrier network-type masks now allow 5G; null when they were left alone. */
+        val networkTypesOpen: Boolean? = null,
     )
 
     /**
      * The Android half of "Fix 5G": VoLTE, VoNR, the LTE+ icon, LTE carrier aggregation and
-     * 5G NSA + SA. Bands and the network-type preference are left as they are. Undo restores
-     * the previous state from the snapshot.
+     * 5G NSA + SA. Bands are left as they are, and so is the network-type preference unless
+     * [openNetworkTypes] is set (then NR and LTE are added to the user and carrier masks only if
+     * either leaves one out). Undo restores the previous state from the snapshot.
      */
-    suspend fun applyFiveGSettings(): FiveGSettingsResult {
+    suspend fun applyFiveGSettings(openNetworkTypes: Boolean = false): FiveGSettingsResult {
         saveChangeSnapshot("Fix 5G: carrier settings")
         val vonrSupported = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE
         publishBundle {
@@ -408,6 +411,7 @@ class SubscriptionModer(
                 intArrayOf(CarrierConfigManager.CARRIER_NR_AVAILABILITY_NSA, CarrierConfigManager.CARRIER_NR_AVAILABILITY_SA),
             )
         }
+        val networkTypesOpen = if (openNetworkTypes) openNrNetworkTypes() else null
         val ca = if (getTensorLteCaEnabled() == true) true else setTensorLteCaEnabled(true)
         restartIMSRegistration()
         settlePause(750)
@@ -417,6 +421,71 @@ class SubscriptionModer(
             nrModes = nrAvailabilityIndex == 3,
             ltePlusIcon = !getBooleanValue(CarrierConfigManager.KEY_HIDE_LTE_PLUS_DATA_ICON_BOOL),
             lteCa = ca,
+            networkTypesOpen = networkTypesOpen,
+        )
+    }
+
+    /**
+     * Adds NR and LTE to the user and carrier network-type masks when either leaves one out, and
+     * does nothing otherwise, so a phone that already allows 5G keeps its own preference.
+     */
+    private fun openNrNetworkTypes(): Boolean {
+        val phone = this.loadCachedInterface { telephony }
+        val needed = TelephonyManager.NETWORK_TYPE_BITMASK_NR or TelephonyManager.NETWORK_TYPE_BITMASK_LTE
+        val readable = listOf(
+            TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_USER,
+            TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_CARRIER,
+        ).mapNotNull { reason -> runCatching { phone.getAllowedNetworkTypesForReason(subscriptionId, reason) }.getOrNull() }
+        if (readable.isNotEmpty() && readable.all { it and needed == needed }) return true
+        if (!setRadioMode(1, recordChange = false)) return false
+        return listOf(
+            TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_USER,
+            TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_CARRIER,
+        ).all { reason ->
+            runCatching { phone.getAllowedNetworkTypesForReason(subscriptionId, reason) and needed == needed }.getOrDefault(false)
+        }
+    }
+
+    /**
+     * Reads the live state and decides, from what Android exposes, whether the phone is on 5G
+     * standalone and, if not, whether a setting on the phone is what holds it back. Reads only;
+     * works with root or Shizuku. [simPlmn] is the SIM's MCC+MNC.
+     */
+    fun getStandaloneReadiness(simPlmn: String?): StandaloneReadiness {
+        val radio = getRadioDiagnostics()
+        return standaloneReadinessFrom(radio, getRootForceReport(radio), simPlmn)
+    }
+
+    /** The same check from readings the caller already has, for example the last sample of a field test. */
+    fun standaloneReadinessFrom(
+        radio: RadioDiagnostics,
+        force: RootForceReport,
+        simPlmn: String?,
+    ): StandaloneReadiness {
+        val voNr = if (Build.VERSION.SDK_INT >= VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching { getBooleanValue(CarrierConfigManager.KEY_VONR_ENABLED_BOOL) }.getOrNull()
+        } else {
+            null
+        }
+        return StandaloneReadinessRules.evaluate(
+            StandaloneInputs(
+                inService = radio.serviceState == "In service",
+                dataRat = radio.dataRat,
+                nrState = radio.nrState,
+                servingNrBands = radio.servingNrBands.toList(),
+                visibleNrBands = radio.nrBands.toList(),
+                nrAvailable = radio.nrAvailable,
+                endcAvailable = radio.endcAvailable,
+                gates = force.gates.map { NrGate(it.label, it.mask != null, it.lteAllowed, it.nrAllowed) },
+                carrierNsa = force.carrierNsa,
+                carrierSa = force.carrierSa,
+                voNrEnabled = voNr,
+                imsRegistered = radio.imsRegistered,
+                imsTransport = radio.imsTransport,
+                rejectCause = radio.registrationRejectCause,
+                registeredPlmn = radio.registeredPlmn?.takeIf { it.isNotBlank() } ?: radio.operatorNumeric.ifBlank { null },
+                simPlmn = simPlmn,
+            ),
         )
     }
 
@@ -1539,6 +1608,8 @@ class SubscriptionModer(
 
     /** Returns null on devices without Samsung SLSI's OEM radio service. */
     fun getTensorLteCaEnabled(): Boolean? {
+        // The interface and node number are Samsung's; never send them to another vendor's service.
+        if (!DeviceProfiles.current.mayHaveSamsungOemRil) return null
         val data = Parcel.obtain()
         val reply = Parcel.obtain()
         return try {
@@ -1565,6 +1636,7 @@ class SubscriptionModer(
 
     /** Requests the Tensor modem CA node and verifies the value through the matching getter. */
     suspend fun setTensorLteCaEnabled(enabled: Boolean): Boolean? {
+        if (!DeviceProfiles.current.mayHaveSamsungOemRil) return null
         val data = Parcel.obtain()
         val reply = Parcel.obtain()
         return try {

@@ -1,5 +1,18 @@
 # Changelog
 
+### Unreleased - Xiaomi 12 (cupid) and Telekom 5G+ support
+
+- Root support for Xiaomi phones with a Qualcomm modem, written for the Xiaomi 12 ("cupid") on Telekom Deutschland. **It has not been run on that phone or with a Telekom SIM.** Read the [guide](docs/xiaomi-5g-sa.md), which includes what Telekom's own pages say about 5G+ and a field-test checklist.
+- New device profile: Xiaomi, Redmi and POCO phones are told apart from Tensor Pixels, with the modem family (Qualcomm, MediaTek, Shannon) read from `Build`. The Tensor device list and its behaviour are unchanged.
+- Fix 5G on a non-Tensor phone applies only the Android-side settings (VoLTE, VoNR, LTE+ icon, NSA + SA availability) and adds 5G and 4G back to the User and Carrier allowed-network-type masks if they leave one out. The Tensor modem patches (`cfg.db`, UE capability table) are hidden there instead of offered.
+- New **Check SA now**: reads the live state and says whether the phone is on 5G SA, on NSA, blocked by a setting on the phone (Fix 5G opens it), or open on the phone side but not on SA. It never treats a "5G" icon as proof.
+- New root-only **Re-attach (airplane mode, 10 s)**, which restores airplane mode if the change fails half way.
+- Telekom Deutschland (26201, 26206) gets a note in the SA check: Telekom's pages offer standalone 5G as the 5G+ Ultra option, with a current MagentaMobil tariff, a phone on its supported list and an app that uses it. The app cannot book that option or change that list.
+- Setup: the Tensor "Modem region patch" check is no longer shown on other phones. On Xiaomi a non-blocking **Settings after a restart** check opens the MIUI / HyperOS Autostart screen.
+- Field-test reports from other phones carry the device family and a "STANDALONE 5G" section. The Samsung OEM RIL node is no longer queried on a known Qualcomm or MediaTek modem.
+- Not changed: the root service's six-property write allow-list, the app version and the in-app release notes. No Qualcomm or Xiaomi vendor property or modem file is written.
+- 37 new unit tests (154 in all, 1 skipped as before). The build was checked with a stand-in API jar, not the project's patched one: run CI for the real check.
+
 ### 2.3.2 - Root & 5G guide, Built by Nadeeja Nirmala, new icons
 
 - The [Pixel IMS 5G guide](https://barrylk.github.io/pixel-ims-5g-guide/) (firmware finder, Magisk / KernelSU Next rooting, Play Integrity, 5G setup) opens from Home, About and the Fix 5G card when the phone needs root.
