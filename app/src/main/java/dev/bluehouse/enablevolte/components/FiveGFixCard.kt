@@ -1,6 +1,10 @@
 package dev.bluehouse.enablevolte.components
 
 import dev.bluehouse.enablevolte.ui.icons.AppIcons
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -20,6 +24,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.bluehouse.enablevolte.BandReport
@@ -28,6 +33,7 @@ import dev.bluehouse.enablevolte.FiveGFixAction
 import dev.bluehouse.enablevolte.FiveGFixUiState
 import dev.bluehouse.enablevolte.FiveGFixViewModel
 import dev.bluehouse.enablevolte.FiveGFixPlanner
+import dev.bluehouse.enablevolte.NetworkTypeMasks
 import dev.bluehouse.enablevolte.ShizukuFiveGNote
 import dev.bluehouse.enablevolte.ReadinessRules
 import dev.bluehouse.enablevolte.StandaloneReadiness
@@ -38,6 +44,10 @@ import dev.bluehouse.enablevolte.ui.theme.IosType
 @Composable
 fun FiveGFixCard(viewModel: FiveGFixViewModel, carrierName: String) {
     val ui by viewModel.state.collectAsState()
+    val context = LocalContext.current
+    // The standalone test reads what the phone is registered on, which takes the Phone permission: ask before it starts.
+    // Granted or not, the test then goes on to say what it could or could not do.
+    val phonePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { viewModel.confirm() }
     FiveGFixContent(
         ui = ui,
         carrierName = carrierName,
@@ -51,7 +61,15 @@ fun FiveGFixCard(viewModel: FiveGFixViewModel, carrierName: String) {
             onDismissRequest = viewModel::cancel,
             title = { Text(confirmTitle(action)) },
             text = { Text(confirmText(action, ui)) },
-            confirmButton = { TextButton(onClick = viewModel::confirm) { Text(confirmButton(action)) } },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val needsPhone = action == FiveGFixAction.SA_TRIAL &&
+                            context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED
+                        if (needsPhone) phonePermission.launch(Manifest.permission.READ_PHONE_STATE) else viewModel.confirm()
+                    },
+                ) { Text(confirmButton(action)) }
+            },
             dismissButton = { TextButton(onClick = viewModel::cancel) { Text("Cancel") } },
         )
     }
@@ -258,6 +276,32 @@ private fun StandaloneFixContent(
                 enabled = !busy && !ui.loading,
             )
         }
+        if (ui.canTrial) {
+            Spacer(Modifier.size(6.dp))
+            TonalPillButton(
+                if (ui.busy == FiveGFixAction.SA_TRIAL) "Testing standalone 5G…" else "Test standalone 5G (about 1 minute)",
+                { onRequest(FiveGFixAction.SA_TRIAL) },
+                Modifier.fillMaxWidth(),
+                enabled = !busy && !ui.loading && ui.trialPending == null,
+            )
+        }
+    }
+
+    if (ui.busy == FiveGFixAction.SA_TRIAL && ui.trialStatus != null) {
+        NoteBox(ui.trialStatus, StatusTone.ACCENT)
+    }
+    if (ui.trialPending != null && ui.busy != FiveGFixAction.SA_TRIAL) {
+        NoteBox(
+            "An earlier standalone test did not finish, so the network type of this SIM may still be set to 5G only " +
+                "(${NetworkTypeMasks.names(ui.trialPending.original)} is the setting to go back to). Restore it now.",
+            StatusTone.DANGER,
+        )
+        PrimaryPillButton(
+            text = if (ui.busy == FiveGFixAction.SA_RESTORE) "Restoring…" else "Restore my network setting",
+            onClick = { onRequest(FiveGFixAction.SA_RESTORE) },
+            enabled = !busy,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 
     if (ui.outcome.isNotEmpty()) {
@@ -401,12 +445,16 @@ private fun confirmTitle(action: FiveGFixAction) = when (action) {
     FiveGFixAction.REMOVE_CAPABILITY_PATCH -> "Remove the 5G band patch?"
     FiveGFixAction.REBOOT -> "Reboot now?"
     FiveGFixAction.REATTACH -> "Re-attach to the network?"
+    FiveGFixAction.SA_TRIAL -> "Test standalone 5G?"
+    FiveGFixAction.SA_RESTORE -> "Put your network setting back?"
 }
 
 private fun confirmButton(action: FiveGFixAction) = when (action) {
     FiveGFixAction.AUTO -> "Fix 5G"
     FiveGFixAction.REBOOT -> "Reboot"
     FiveGFixAction.REATTACH -> "Re-attach"
+    FiveGFixAction.SA_TRIAL -> "Start the test"
+    FiveGFixAction.SA_RESTORE -> "Restore"
     FiveGFixAction.REMOVE_CARRIER_PATCH, FiveGFixAction.REMOVE_CAPABILITY_PATCH -> "Remove"
     else -> "Install"
 }
@@ -443,5 +491,14 @@ private fun confirmText(action: FiveGFixAction, ui: FiveGFixUiState): String {
         FiveGFixAction.REATTACH ->
             "Turns airplane mode on for 10 seconds and off again so the modem registers with the new settings. " +
                 "Calls and data stop for that time. If it fails half way, the app turns airplane mode off again."
+        FiveGFixAction.SA_TRIAL ->
+            "For about a minute this sets the SIM to 5G only. A phone that can use standalone 5G here registers on it; " +
+                "if it cannot, calls and mobile data stop until the test ends, then everything comes back. " +
+                "Run Fix 5G first, and do not start this if you may need to call in the next few minutes.\n\n" +
+                "Your current setting is saved first and put back afterwards, and a timer in a shell of its own " +
+                "restores it even if this app is closed. If a restore ever fails: Settings, SIM cards & mobile networks, " +
+                "your SIM, Preferred network type, then the 5G/4G/3G/2G (automatic) entry."
+        FiveGFixAction.SA_RESTORE ->
+            "Writes back the network-type setting this SIM had before the standalone test, and reads it back to confirm."
     }
 }

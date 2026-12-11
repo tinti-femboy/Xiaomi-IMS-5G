@@ -36,6 +36,11 @@ data class StandaloneInputs(
      * "Unknown" when the phone would not say. Null leaves the decision to [inService].
      */
     val serviceState: String? = null,
+    /**
+     * False when the reply that said whether IMS is registered cannot be trusted, because another reading from the same
+     * route had to be taken from elsewhere. An unreadable answer must not read as "not registered".
+     */
+    val imsReadable: Boolean = true,
 )
 
 enum class StandaloneVerdict {
@@ -177,10 +182,15 @@ object StandaloneReadinessRules {
                 },
             )
             add(
-                if (input.imsRegistered) {
-                    StandaloneFinding(FindingTone.GOOD, "IMS registered", "Over ${input.imsTransport}.")
-                } else {
-                    StandaloneFinding(
+                when {
+                    input.imsRegistered -> StandaloneFinding(FindingTone.GOOD, "IMS registered", "Over ${input.imsTransport}.")
+                    !input.imsReadable -> StandaloneFinding(
+                        FindingTone.INFO,
+                        "IMS registration not readable",
+                        "Android's answer for this came back empty, so it says nothing about whether IMS is registered. " +
+                            "Copy diagnostics on Home shows the raw reading.",
+                    )
+                    else -> StandaloneFinding(
                         FindingTone.WARNING,
                         "IMS not registered",
                         "Calls over VoLTE or VoNR need it. Restart IMS, or look at the VoLTE check.",

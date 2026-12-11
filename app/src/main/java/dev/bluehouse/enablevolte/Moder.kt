@@ -51,7 +51,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 object InterfaceCache {
-    val cache = HashMap<String, IInterface>()
+    val cache = java.util.concurrent.ConcurrentHashMap<String, IInterface>()
 }
 
 open class Moder {
@@ -59,6 +59,9 @@ open class Moder {
     val KEY_IMS_USER_AGENT = "ims.ims_user_agent_string"
 
     protected inline fun <reified T : IInterface> loadCachedInterface(interfaceLoader: () -> T): T {
+        // On a Xiaomi 12 every call through an interface kept from an earlier moment came back empty (zeros and nulls,
+        // no error) while the same call on a binder looked up just then worked, so there nothing is kept.
+        if (!DeviceProfiles.current.isTensorPixel && PrivilegeManager.activeMode == PrivilegeMode.SHIZUKU) return interfaceLoader()
         InterfaceCache.cache[T::class.java.name]?.let {
             return it as T
         } ?: run {
@@ -68,19 +71,30 @@ open class Moder {
         }
     }
 
+    /**
+     * The binder of a telephony service. Phones other than Pixels ask the service manager at the moment of the call (the
+     * lookup the transport self-test makes, which worked on a Xiaomi 12); Pixels keep asking the framework's registerer.
+     */
+    protected fun serviceBinder(name: String, viaFramework: () -> IBinder?): IBinder {
+        if (!DeviceProfiles.current.isTensorPixel) {
+            runCatching { ServiceManager.getService(name) }.getOrNull()?.let { return it }
+        }
+        val binder = try {
+            viaFramework()
+        } catch (e: NoClassDefFoundError) {
+            ServiceManager.getService(name)
+        }
+        return binder ?: error("The $name service is not registered")
+    }
+
     protected val carrierConfigLoader: ICarrierConfigLoader
         get() =
             ICarrierConfigLoader.Stub.asInterface(
                 PrivilegeManager.wrapService(
                     Context.CARRIER_CONFIG_SERVICE,
-                    try {
-                        TelephonyFrameworkInitializer
-                            .getTelephonyServiceManager()
-                            .carrierConfigServiceRegisterer
-                            .get()
-                    } catch (e: NoClassDefFoundError) {
-                        ServiceManager.getService(Context.CARRIER_CONFIG_SERVICE)
-                    }!!,
+                    serviceBinder(Context.CARRIER_CONFIG_SERVICE) {
+                        TelephonyFrameworkInitializer.getTelephonyServiceManager().carrierConfigServiceRegisterer.get()
+                    },
                 ),
             )
 
@@ -89,14 +103,9 @@ open class Moder {
             ITelephony.Stub.asInterface(
                 PrivilegeManager.wrapService(
                     Context.TELEPHONY_SERVICE,
-                    try {
-                        TelephonyFrameworkInitializer
-                            .getTelephonyServiceManager()
-                            .telephonyServiceRegisterer
-                            .get()
-                    } catch (e: NoClassDefFoundError) {
-                        ServiceManager.getService(Context.TELEPHONY_SERVICE)
-                    }!!,
+                    serviceBinder(Context.TELEPHONY_SERVICE) {
+                        TelephonyFrameworkInitializer.getTelephonyServiceManager().telephonyServiceRegisterer.get()
+                    },
                 ),
             )
 
@@ -105,14 +114,9 @@ open class Moder {
             IPhoneSubInfo.Stub.asInterface(
                 PrivilegeManager.wrapService(
                     "iphonesubinfo",
-                    try {
-                        TelephonyFrameworkInitializer
-                            .getTelephonyServiceManager()
-                            .phoneSubServiceRegisterer
-                            .get()
-                    } catch (e: NoClassDefFoundError) {
-                        ServiceManager.getService("iphonesubinfo")
-                    }!!,
+                    serviceBinder("iphonesubinfo") {
+                        TelephonyFrameworkInitializer.getTelephonyServiceManager().phoneSubServiceRegisterer.get()
+                    },
                 ),
             )
 
@@ -121,14 +125,9 @@ open class Moder {
             ISub.Stub.asInterface(
                 PrivilegeManager.wrapService(
                     "isub",
-                    try {
-                        TelephonyFrameworkInitializer
-                            .getTelephonyServiceManager()
-                            .subscriptionServiceRegisterer
-                            .get()
-                    } catch (e: NoClassDefFoundError) {
-                        ServiceManager.getService("isub")
-                    }!!,
+                    serviceBinder("isub") {
+                        TelephonyFrameworkInitializer.getTelephonyServiceManager().subscriptionServiceRegisterer.get()
+                    },
                 ),
             )
 }
@@ -147,13 +146,16 @@ private fun settlePause(millis: Long) = Thread.sleep(millis)
 private const val BROKER_TIMEOUT_SECONDS = 5L
 
 /** On phones other than Pixels, how often and how long to wait before the read-back is called unconfirmed. */
-private const val READ_BACK_RETRIES = 3
-private const val READ_BACK_PAUSE_MS = 700L
-private const val SHOWS_CHANGE_READS = 3
-private const val SHOWS_CHANGE_PAUSE_MS = 500L
+// The carrier configuration is empty for a few seconds after an override while the phone reloads it (a Xiaomi 12 took longer than two).
+private const val READ_BACK_RETRIES = 6
+private const val READ_BACK_PAUSE_MS = 1_000L
+private const val SHOWS_CHANGE_READS = 8
+private const val SHOWS_CHANGE_PAUSE_MS = 750L
 private const val TRACE_NOTE_ENTRIES = 4
 private const val READ_VIA_SHELL = "the Shizuku shell"
 private const val MAX_SHELL_SLOT = 9
+private const val SHELL_MASK_WAIT_MS = 8_000L
+private const val SHELL_MASK_CHARS = 2_000
 private const val KEY_NOTE_CHARS = 36
 private const val ANSWER_NOTE_CHARS = 60
 
@@ -474,7 +476,7 @@ class SubscriptionModer(
                 result = readBack()
             }
         }
-        if (!result.readable && ShizukuShell.available()) result = shellReadBack(result, vonrSupported)
+        if (!result.readable && ShizukuShell.carrierConfigCommandUsable()) result = shellReadBack(result, vonrSupported)
         val sent = OverrideTrace.recent(context, subscriptionId).takeLast(TRACE_NOTE_ENTRIES)
         return result.copy(overrideNote = sent.takeIf { it.isNotEmpty() }?.joinToString("; ") { it.display() })
     }
@@ -602,6 +604,8 @@ class SubscriptionModer(
                 registeredPlmn = radio.registeredPlmn?.takeIf { it.isNotBlank() } ?: radio.operatorNumeric.ifBlank { null },
                 simPlmn = simPlmn,
                 serviceState = radio.serviceState,
+                // The service state came from elsewhere because this route had nothing: its other answers are as empty.
+                imsReadable = radio.serviceStateVia == null,
             ),
         )
     }
@@ -1137,6 +1141,18 @@ class SubscriptionModer(
         else -> null
     }
 
+    /**
+     * The user's network-type mask as `cmd phone get-allowed-network-types-for-users` prints it, for phones where the
+     * forwarded read comes back empty. Null when Shizuku has no shell, or the answer is not a list of known types.
+     */
+    private fun shellUserMask(): Long? {
+        if (!ShizukuShell.available()) return null
+        val slot = shellSlot() ?: return null
+        val result = ShizukuShell.runner.run(ShizukuShell.script(SaTrialScripts.read(slot)), SHELL_MASK_WAIT_MS, SHELL_MASK_CHARS)
+        if (result.exitCode != 0) return null
+        return NetworkTypeMasks.parse(result.output.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty())
+    }
+
     fun getRootForceReport(radio: RadioDiagnostics? = null): RootForceReport {
         val phone = this.loadCachedInterface { telephony }
         val gates = ROOT_FORCE_REASONS.map { (reason, label) ->
@@ -1145,6 +1161,11 @@ class SubscriptionModer(
             }.getOrNull()
                 // No phone allows nothing at all: a mask of 0 on another phone is an empty reply, not a policy.
                 ?.takeUnless { it == 0L && !DeviceProfiles.current.isTensorPixel }
+                ?: if (reason == TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_USER && !DeviceProfiles.current.isTensorPixel) {
+                    runCatching { shellUserMask() }.getOrNull()
+                } else {
+                    null
+                }
             NetworkGate(
                 reason = reason,
                 label = label,
@@ -1969,7 +1990,7 @@ class SubscriptionModer(
     }
 
     private fun shellShows(key: String, expected: Boolean): Boolean {
-        if (!ShizukuShell.available()) return false
+        if (!ShizukuShell.carrierConfigCommandUsable()) return false
         val slot = shellSlot() ?: return false
         val answer = runCatching { ShellCarrierConfig.read(ShizukuShell.runner, slot, listOf(key)) }.getOrNull()?.firstOrNull()
             ?: return false
@@ -1994,7 +2015,7 @@ class SubscriptionModer(
         // that the carrier configuration does not show afterwards, is followed by the next: the other Binder
         // route, then the phone's shell where Shizuku offers one.
         val second = if (first == OverrideRoute.BROKER) OverrideRoute.DIRECT else OverrideRoute.BROKER
-        val routes = listOfNotNull(first, second, OverrideRoute.SHELL.takeIf { ShizukuShell.available() })
+        val routes = listOfNotNull(first, second, OverrideRoute.SHELL.takeIf { ShizukuShell.carrierConfigCommandUsable() })
         val errors = LinkedHashMap<OverrideRoute, Throwable?>()
         for (route in routes) {
             val error = tryRoute(route, bundle?.let { Bundle(it) }, failOnTimeout = true)
@@ -2268,6 +2289,53 @@ class SubscriptionModer(
             return null
         }
         return this.getConfigForSubId(this.loadCachedInterface { carrierConfigLoader }, subscriptionId)
+    }
+
+    /**
+     * Calls the telephony services the way the rest of this class does and says what each call returned or threw, in the
+     * same words as the transport self-test, which makes the same calls on binders it looks up itself. Side by side, the
+     * two lists show whether the fault lies in how this class gets its interfaces.
+     */
+    fun appPathSelfCheck(): List<String> = buildList {
+        fun check(label: String, block: () -> String) {
+            add("$label: " + runCatching(block).getOrElse { "threw ${DiagnosticsReport.brief(it, frames = 0)}" })
+        }
+
+        fun alive(binder: IBinder?) = if (binder == null) "null" else "alive=${binder.pingBinder()}"
+        val slot = runCatching { simSlotIndex }.getOrNull()
+        add("slot index this app uses for subscription $subscriptionId: ${slot ?: "unknown"}")
+        check("phone binder, by the service manager and by the framework") {
+            val viaManager = ServiceManager.getService(Context.TELEPHONY_SERVICE)
+            val viaFramework = TelephonyFrameworkInitializer.getTelephonyServiceManager().telephonyServiceRegisterer.get()
+            "service manager ${alive(viaManager)}, framework ${alive(viaFramework)}, same object ${viaManager == viaFramework}"
+        }
+        check("mode and interface") {
+            "mode ${PrivilegeManager.activeMode}, the phone interface is kept between calls: " +
+                (InterfaceCache.cache.containsKey(ITelephony::class.java.name))
+        }
+        val phone = runCatching { this@SubscriptionModer.loadCachedInterface { telephony } }
+        phone.onFailure { add("phone interface: threw ${DiagnosticsReport.brief(it, frames = 0)}") }
+        phone.getOrNull()?.let { telephony ->
+            check("getServiceStateForSlot(slot ${slot ?: -1}, shell package)") {
+                val state = telephony.getServiceStateForSlot(slot ?: 0, false, false, "com.android.shell", null)
+                if (state == null) "null (nothing came back)" else "state ${state.state}"
+            }
+            ROOT_FORCE_REASONS.forEach { (reason, label) ->
+                check("getAllowedNetworkTypesForReason($label)") {
+                    val mask = telephony.getAllowedNetworkTypesForReason(subscriptionId, reason)
+                    "0x${java.lang.Long.toHexString(mask)} (${NetworkTypeMasks.names(mask)})"
+                }
+            }
+            check("isImsRegistered") { telephony.isImsRegistered(subscriptionId).toString() }
+            check("getAllCellInfo") { "${telephony.getAllCellInfo("com.android.shell", null)?.size ?: "null"} cells" }
+        }
+        check("carrier configuration") {
+            val loader = this@SubscriptionModer.loadCachedInterface { carrierConfigLoader }
+            val packageName = loader.defaultCarrierServicePackageName
+            val privileged = privilegedConfigForSubId(loader, subscriptionId)
+            "package ${packageName ?: "null"}, privileged read ${privileged?.size() ?: "null"} settings, " +
+                "public read ${publicConfigForSubId(subscriptionId)?.size() ?: "null"} settings"
+        }
     }
 
     /**

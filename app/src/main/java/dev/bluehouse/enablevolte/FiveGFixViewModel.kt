@@ -1,8 +1,14 @@
 package dev.bluehouse.enablevolte
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Application
+import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.telephony.NetworkRegistrationInfo
+import android.telephony.ServiceState
+import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
@@ -10,12 +16,16 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /** Work that changes the phone; each one is confirmed in a dialog first. */
 enum class FiveGFixAction {
@@ -29,6 +39,12 @@ enum class FiveGFixAction {
 
     /** Airplane mode for a few seconds so the modem registers again with the new settings (root, or a Shizuku shell). */
     REATTACH,
+
+    /** "5G only" for a minute to see whether the phone can register on standalone 5G at all; the old setting is put back. */
+    SA_TRIAL,
+
+    /** Puts back the network-type setting of a standalone test that did not finish. */
+    SA_RESTORE,
 }
 
 data class FiveGFixUiState(
@@ -45,6 +61,12 @@ data class FiveGFixUiState(
     /** The standalone-5G check; read only on phones that are not Tensor Pixels. */
     val standalone: StandaloneReadiness? = null,
     val checkingStandalone: Boolean = false,
+    /** The standalone test can run: Shizuku offers a shell to read and write the network types with. */
+    val canTrial: Boolean = false,
+    /** A standalone test that left the network types changed, until its setting is back. */
+    val trialPending: SaTrialPending? = null,
+    /** What the running standalone test is doing, one line. */
+    val trialStatus: String? = null,
     val confirming: FiveGFixAction? = null,
     /** Result lines of the last run, kept until dismissed. */
     val outcome: List<String> = emptyList(),
@@ -64,6 +86,7 @@ class FiveGFixViewModel(
     private val allPlmns: List<String>,
 ) : AndroidViewModel(application) {
     private val moder = SubscriptionModer(application, subId)
+    private val trialStore: SaTrialStore = PreferencesSaTrialStore(application)
     private val device = DeviceProfiles.current
     private val _state = MutableStateFlow(FiveGFixUiState(plmn = plmn, device = device))
     val state: StateFlow<FiveGFixUiState> = _state.asStateFlow()
@@ -83,7 +106,9 @@ class FiveGFixViewModel(
     private suspend fun reload() {
         _state.value = _state.value.copy(loading = _state.value.plan == null)
         val root = rootReady()
-        val canReattach = root || withContext(Dispatchers.IO) { ShizukuShell.available() }
+        val shell = withContext(Dispatchers.IO) { ShizukuShell.available() }
+        val canReattach = root || shell
+        val pending = withContext(Dispatchers.IO) { runCatching { trialStore.read() }.getOrNull() }
         val (capability, carrier) = withContext(Dispatchers.IO) {
             // The modem files these read exist only on Tensor Pixels.
             if (root && device.hasTensorModemTools) {
@@ -98,6 +123,8 @@ class FiveGFixViewModel(
             loading = false,
             rootMode = root,
             canReattach = canReattach,
+            canTrial = shell && !device.hasTensorModemTools,
+            trialPending = pending,
             capability = capability,
             carrier = carrier,
             plan = FiveGFixPlanner.plan(device, capability, carrier, plmn),
@@ -255,11 +282,86 @@ class FiveGFixViewModel(
                 lines += "Rebooting…"
             }
             FiveGFixAction.REATTACH -> lines += reattach()
+            FiveGFixAction.SA_TRIAL -> lines += standaloneTrial()
+            FiveGFixAction.SA_RESTORE -> lines += restoreStandaloneTrial()
         }
         if (_state.value.rebootNeeded && action != FiveGFixAction.REBOOT) {
             lines += "Reboot to finish: the modem reads these files only when it starts."
         }
         return lines
+    }
+
+    /** The registration Android reports for this SIM right now, from the public API an ordinary app may read. */
+    @SuppressLint("MissingPermission")
+    private fun observeRegistration(): SaObservation {
+        val telephony = getApplication<Application>().getSystemService(TelephonyManager::class.java)
+            ?.createForSubscriptionId(subId) ?: return SaObservation(null, null)
+        val state = runCatching { telephony.serviceState }.getOrNull() ?: return SaObservation(null, null)
+        var type = runCatching { telephony.dataNetworkType }.getOrDefault(TelephonyManager.NETWORK_TYPE_UNKNOWN)
+        if (type == TelephonyManager.NETWORK_TYPE_UNKNOWN) {
+            type = runCatching {
+                state.getNetworkRegistrationInfo(NetworkRegistrationInfo.DOMAIN_PS, android.telephony.AccessNetworkConstants.TRANSPORT_TYPE_WWAN)
+                    ?.accessNetworkTechnology
+            }.getOrNull() ?: TelephonyManager.NETWORK_TYPE_UNKNOWN
+        }
+        return SaObservation(state.state == ServiceState.STATE_IN_SERVICE, ratName(type))
+    }
+
+    /** What the radio log says since [startedAtMs], without anything that places or names a person. */
+    private fun radioLogSince(startedAtMs: Long): List<String> {
+        val printed = ShizukuShell.runner.run(
+            ShizukuShell.script("logcat -b radio -d -v threadtime -t $RADIO_LOG_TAIL"),
+            RADIO_LOG_WAIT_MS,
+            RADIO_LOG_CHARS,
+        )
+        val from = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date(startedAtMs))
+        return printed.output.lines()
+            .filter { it.length > TIMESTAMP_CHARS && it.take(TIMESTAMP_CHARS) >= from && !ShellDiagnostics.PRIVATE_LINE.containsMatchIn(it) }
+            .map { DiagnosticsRedaction.scrub(it.trim()).take(RADIO_LINE_CHARS) }
+            .takeLast(RADIO_LOG_KEEP)
+    }
+
+    /** "5G only" for a minute, then the old setting back: the definitive test of whether this phone can register on SA. */
+    private suspend fun standaloneTrial(): List<String> {
+        check(ShizukuShell.available()) { "Shizuku is not running, or this app is not allowed to use it" }
+        // Without the Phone permission the test could not see what the phone registers on, and would blame the modem.
+        val canSee = getApplication<Application>().checkSelfPermission(Manifest.permission.READ_PHONE_STATE) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!canSee) {
+            return listOf(
+                "Not run: the test needs the Phone permission to see what the phone is registered on. " +
+                    "Allow it (Settings, Apps, this app, Permissions) and start the test again. Nothing was changed.",
+            )
+        }
+        val slot = moder.simSlotIndex
+        val startedAt = System.currentTimeMillis()
+        val trial = SaTrial(
+            runner = ShizukuShell.runner,
+            store = trialStore,
+            observe = ::observeRegistration,
+            radioLog = { radioLogSince(startedAt) },
+            progress = { text -> _state.value = _state.value.copy(trialStatus = text) },
+        )
+        // Not cancellable: leaving this screen in the middle must never leave the phone set to 5G only.
+        val result = withContext(NonCancellable + Dispatchers.IO) { trial.run(subId, slot) }
+        _state.value = _state.value.copy(trialStatus = null, trialPending = trialStore.read())
+        return result.lines
+    }
+
+    private suspend fun restoreStandaloneTrial(): List<String> {
+        check(ShizukuShell.available()) { "Shizuku is not running, or this app is not allowed to use it" }
+        val pending = trialStore.read() ?: return listOf("There is nothing to restore.")
+        val trial = SaTrial(runner = ShizukuShell.runner, store = trialStore, observe = ::observeRegistration)
+        val lines = withContext(NonCancellable + Dispatchers.IO) { trial.restore(pending) }
+        _state.value = _state.value.copy(trialPending = trialStore.read())
+        return lines
+    }
+
+    private fun ratName(type: Int): String? = when (type) {
+        TelephonyManager.NETWORK_TYPE_UNKNOWN -> null
+        TelephonyManager.NETWORK_TYPE_NR -> "NR"
+        TelephonyManager.NETWORK_TYPE_LTE -> "LTE"
+        else -> TelephonyManager.getNetworkTypeName(type)
     }
 
     /** Airplane mode on for [REATTACH_OFF_SECONDS] seconds: through the root service, or else by a shell Shizuku starts. */
@@ -324,6 +426,12 @@ class FiveGFixViewModel(
         private const val SHELL_START_WAIT_MS = 10_000L
         private const val SHELL_START_CHARS = 4_000
         private const val SHELL_NOTE_CHARS = 160
+        private const val RADIO_LOG_TAIL = 6_000
+        private const val RADIO_LOG_WAIT_MS = 15_000L
+        private const val RADIO_LOG_CHARS = 1_500_000
+        private const val RADIO_LINE_CHARS = 300
+        private const val RADIO_LOG_KEEP = 40
+        private const val TIMESTAMP_CHARS = 14
         private const val REATTACHED = "Airplane mode was on for about $REATTACH_OFF_SECONDS seconds and is off again. " +
             "Give the phone a few seconds to register, then check standalone 5G."
         private const val STANDALONE_FOLLOW_UP =

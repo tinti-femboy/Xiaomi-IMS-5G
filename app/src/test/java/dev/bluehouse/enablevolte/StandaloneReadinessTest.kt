@@ -25,6 +25,7 @@ class StandaloneReadinessTest {
         carrierSa: Boolean = true,
         voNrEnabled: Boolean? = true,
         imsRegistered: Boolean = true,
+        imsReadable: Boolean = true,
         rejectCause: Int? = null,
         registeredPlmn: String? = "26201",
         simPlmn: String? = "26201",
@@ -34,7 +35,7 @@ class StandaloneReadinessTest {
     ) = StandaloneInputs(
         inService = inService, dataRat = dataRat, nrState = nrState, servingNrBands = servingNrBands,
         visibleNrBands = visibleNrBands, nrAvailable = nrAvailable, endcAvailable = endcAvailable, gates = gates,
-        carrierNsa = carrierNsa, carrierSa = carrierSa, voNrEnabled = voNrEnabled, imsRegistered = imsRegistered,
+        carrierNsa = carrierNsa, carrierSa = carrierSa, voNrEnabled = voNrEnabled, imsRegistered = imsRegistered, imsReadable = imsReadable,
         imsTransport = "NR", rejectCause = rejectCause, registeredPlmn = registeredPlmn, simPlmn = simPlmn,
         serviceState = serviceState,
     )
@@ -145,6 +146,16 @@ class StandaloneReadinessTest {
         assertEquals(FindingTone.WARNING, StandaloneReadinessRules.evaluate(inputs(voNrEnabled = false)).finding("VoNR")?.tone)
         assertEquals(FindingTone.INFO, StandaloneReadinessRules.evaluate(inputs(voNrEnabled = null)).finding("VoNR")?.tone)
         assertEquals(FindingTone.WARNING, StandaloneReadinessRules.evaluate(inputs(imsRegistered = false)).finding("IMS")?.tone)
+    }
+
+    @Test
+    fun anImsAnswerThatCameBackEmptyIsNotReportedAsAnUnregisteredIms() {
+        val unreadable = StandaloneReadinessRules.evaluate(inputs(imsRegistered = false, imsReadable = false))
+        assertEquals(FindingTone.INFO, unreadable.finding("IMS registration not readable")?.tone)
+        assertNull(unreadable.finding("IMS not registered"))
+        // A readable "no" is still a warning, and a "yes" is still good.
+        assertEquals(FindingTone.WARNING, StandaloneReadinessRules.evaluate(inputs(imsRegistered = false, imsReadable = true)).finding("IMS not registered")?.tone)
+        assertNull(StandaloneReadinessRules.evaluate(inputs(imsRegistered = true, imsReadable = false)).finding("IMS registration not readable"))
     }
 
     @Test

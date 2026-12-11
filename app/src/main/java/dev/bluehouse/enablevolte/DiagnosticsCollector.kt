@@ -7,7 +7,6 @@ import android.os.Bundle
 import android.telephony.SubscriptionInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
@@ -87,7 +86,9 @@ object DiagnosticsCollector {
         }
         val selfTest = async(Dispatchers.IO) {
             DiagnosticsReport.section("Transport self-test: does the route this app reads through carry replies?") {
-                TransportSelfTest.run(app, subscription?.subscriptionId, slot)
+                TransportSelfTest.run(app, subscription?.subscriptionId, slot) {
+                    subscription?.let { SubscriptionModer(app, it.subscriptionId).appPathSelfCheck() }.orEmpty()
+                }
             }
         }
         val shell = async(Dispatchers.IO) { shellSections(slot) }
@@ -98,7 +99,7 @@ object DiagnosticsCollector {
         DiagnosticsReport.render(header(app), sections, footer())
     }
 
-    /** Commands run as the Shizuku user, all at once: they do not depend on the forwarding the rest of the app reads through. */
+    /** Commands run as the Shizuku user, beside the rest: they do not depend on the forwarding the rest of the app reads through. */
     private suspend fun shellSections(slot: Int?): List<DiagnosticsSection> = coroutineScope {
         if (!ShizukuShell.available()) {
             return@coroutineScope listOf(
@@ -108,15 +109,13 @@ object DiagnosticsCollector {
                 ),
             )
         }
-        val probes = ShellDiagnostics.probes(slot).map { probe ->
-            async(Dispatchers.IO) { ShellDiagnostics.run(ShizukuShell.runner, probe) }
+        // One command after the other: side by side, the commands came back with each other's output on a Xiaomi 12.
+        withContext(Dispatchers.IO) {
+            ShellDiagnostics.probes(slot).map { probe -> ShellDiagnostics.run(ShizukuShell.runner, probe) } +
+                DiagnosticsReport.section("Shizuku shell: radio and ROM properties it can read, vendor ones included") {
+                    propertyLines(ShizukuShell.runner, "the Shizuku user")
+                }
         }
-        val properties = async(Dispatchers.IO) {
-            DiagnosticsReport.section("Shizuku shell: radio and ROM properties it can read, vendor ones included") {
-                propertyLines(ShizukuShell.runner, "the Shizuku user")
-            }
-        }
-        probes.awaitAll() + properties.await()
     }
 
     private class Collected(

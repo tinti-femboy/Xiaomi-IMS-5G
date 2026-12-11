@@ -13,12 +13,16 @@ object ShellDiagnostics {
     private const val HELP_LINES = 260
     private const val CONFIG_LINES = 150
     private const val REGISTRY_LINES = 120
-    private const val DUMP_LINES = 140
+    private const val DUMP_LINES = 400
     private const val RADIO_LOG_LINES = 110
     private const val IMS_LINES = 60
     private const val PHONE_DUMP_LINES = 150
     private const val NETWORK_TYPE_LINES = 20
     private const val TIMELINE_LINES = 40
+    private const val PROFILE_LINES = 130
+    private const val PROPERTY_LINES = 120
+    private const val SETTINGS_LINES = 40
+    private const val SERVICE_LINES = 100
 
     /** Settings worth showing from `cc get-value` and `dumpsys carrier_config`. */
     val INTERESTING_KEY = Regex(
@@ -61,39 +65,83 @@ object ShellDiagnostics {
         val shape: (String) -> List<String>,
     )
 
-    /** The commands to run for the SIM in [slot] (the first slot when it is not known). */
-    fun probes(slot: Int?): List<Probe> {
+    /**
+     * The commands to run for the SIM in [slot] (the first slot when it is not known). [userBuild] is true on a
+     * ROM built as "user": Android's own source refuses `cmd phone cc` there, even to root.
+     */
+    fun probes(slot: Int?, userBuild: Boolean = android.os.Build.TYPE == "user"): List<Probe> {
         val sim = (slot ?: 0).coerceIn(0, 9)
-        return listOf(
-            Probe("Shizuku shell: who it runs as", IDENTITY_SCRIPT) { plain(it) },
-            Probe("Shizuku shell: carrier settings printed by `cmd phone cc get-value` (slot $sim)", "cmd phone cc get-value -s $sim") {
-                configLines(it)
-            },
-            Probe("Shizuku shell: what `cmd phone` offers on this ROM", "cmd phone help") { head(it, HELP_LINES) },
-            Probe("Shizuku shell: radio state from dumpsys telephony.registry", "dumpsys telephony.registry") { registryLines(it) },
-            Probe("Shizuku shell: carrier settings from dumpsys carrier_config", "dumpsys carrier_config") { dumpLines(it) },
-            Probe("Shizuku shell: IMS state from dumpsys telephony_ims", "dumpsys telephony_ims") { imsLines(it) },
-            Probe(
-                "Shizuku shell: allowed network types and the 5G state machine from dumpsys phone",
-                "dumpsys phone",
-            ) { phoneDumpLines(it) },
-            Probe("Shizuku shell: allowed network types by `cmd phone` (slot $sim)", "cmd phone get-allowed-network-types-for-users -s $sim") {
-                head(it, NETWORK_TYPE_LINES)
-            },
-            Probe(
-                "Shizuku shell: 5G lines of the radio log",
-                "logcat -b radio -d -v threadtime -t 12000",
-            ) { radioLogLines(it) },
-        )
+        return buildList {
+            add(Probe("Shizuku shell: who it runs as", IDENTITY_SCRIPT) { plain(it) })
+            add(Probe("Shizuku shell: allowed network types by `cmd phone` (slot $sim)", SaTrialScripts.read(sim)) { head(it, NETWORK_TYPE_LINES) })
+            if (userBuild) {
+                add(Probe("Shizuku shell: carrier settings by `cmd phone cc` (slot $sim)", CC_REFUSED_SCRIPT) { plain(it) })
+            } else {
+                add(Probe("Shizuku shell: carrier settings printed by `cmd phone cc get-value` (slot $sim)", "cmd phone cc get-value -s $sim") {
+                    configLines(it)
+                })
+            }
+            add(Probe("Shizuku shell: what `cmd phone` offers on this ROM", "cmd phone help") { head(it, HELP_LINES) })
+            add(Probe("Shizuku shell: radio state from dumpsys telephony.registry", "dumpsys telephony.registry") { registryLines(it) })
+            add(Probe("Shizuku shell: carrier settings from dumpsys carrier_config", "dumpsys carrier_config") { dumpLines(it) })
+            add(Probe("Shizuku shell: IMS state from dumpsys telephony_ims", "dumpsys telephony_ims") { imsLines(it) })
+            add(
+                Probe(
+                    "Shizuku shell: allowed network types and the 5G state machine from dumpsys phone",
+                    "dumpsys phone",
+                ) { phoneDumpLines(it) },
+            )
+            add(Probe("Shizuku shell: modem carrier profiles (read only)", MODEM_PROFILE_SCRIPT) { head(it, PROFILE_LINES) })
+            add(Probe("Shizuku shell: system properties about 5G, standalone and modem profiles", PROPERTY_GREP_SCRIPT) { head(it, PROPERTY_LINES) })
+            add(Probe("Shizuku shell: network-mode settings", SETTINGS_GREP_SCRIPT) { head(it, SETTINGS_LINES) })
+            add(Probe("Shizuku shell: telephony services and apps from Qualcomm and Xiaomi", SERVICES_SCRIPT) { head(it, SERVICE_LINES) })
+            add(
+                Probe(
+                    "Shizuku shell: 5G lines of the radio log",
+                    "logcat -b radio -d -v threadtime -t 12000",
+                ) { radioLogLines(it) },
+            )
+        }
     }
 
     private val IDENTITY_SCRIPT =
         """
         echo "id: ${'$'}(id)"
         echo "selinux context: ${'$'}(cat /proc/self/attr/current 2>&1)"
-        echo "sdk: ${'$'}(getprop ro.build.version.sdk)"
+        echo "sdk: ${'$'}(getprop ro.build.version.sdk), build type: ${'$'}(getprop ro.build.type), debuggable: ${'$'}(getprop ro.debuggable)"
         echo "cmd phone: ${'$'}(cmd phone help 2>&1 | head -n 1)"
         """.trimIndent()
+
+    private const val CC_REFUSED_SCRIPT =
+        "echo 'Not run: Android refuses `cmd phone cc` on a ROM built as \"user\", even to root, so carrier settings " +
+            "cannot be read or written through it on this phone.'"
+
+    /** The modem's carrier-profile (MBN) list the ROM keeps, cut down to the entries that could belong to Telekom Germany. */
+    private val MODEM_PROFILE_SCRIPT =
+        """
+        f=/readonly/firmware/image/modem_pr/mcfg/configs/mcfg_sw/oem_sw.txt
+        if [ -r "${'$'}f" ]; then
+          echo "oem_sw.txt: ${'$'}(wc -l < "${'$'}f") lines"
+          head -n 6 "${'$'}f"
+          echo "-- entries naming Telekom, DT or Germany --"
+          grep -iE 'telekom|(^|[/_ -])dt([/_ .-]|${'$'})|germany|deutsch|(^|[/_ ])de([/_ .-]|${'$'})' "${'$'}f" | head -n 60
+        else
+          echo "oem_sw.txt is not readable here"
+        fi
+        d=/readonly/firmware/image/modem_pr/mcfg/configs/mcfg_sw/generic
+        [ -d "${'$'}d" ] && { echo "-- ${'$'}d --"; ls "${'$'}d" 2>&1 | head -n 40; }
+        """.trimIndent()
+
+    private const val PROPERTY_GREP_SCRIPT =
+        "getprop | grep -iE '5g|nr5g|nsa|endc|vonr|standalone|[._]sa[._=]|mbn|mcfg|volte|vowifi|carrier_?policy' | head -n 120"
+
+    private const val SETTINGS_GREP_SCRIPT =
+        "for t in global system secure; do settings list \$t 2>&1 | grep -iE 'network_mode|preferred_network|5g|nr_|nsa|sa_mode|volte|vonr|enhanced_4g' | sed \"s/^/\$t: /\"; done"
+
+    private const val SERVICES_SCRIPT =
+        "service list 2>&1 | grep -iE 'qti|oemrilhook|radio|ims|phone|miui|xiaomi' | head -n 50; " +
+            "echo '-- packages --'; " +
+            "pm list packages 2>&1 | grep -iE 'qualcomm|qti|miui.*(phone|tele|net|sim)|xiaomi.*(phone|tele|ims|volte)|android\\.phone|telephony|\\.ims' | head -n 40"
 
     /** Runs one probe through [runner] and turns what it printed into a report section. */
     fun run(runner: CommandRunner, probe: Probe): DiagnosticsSection = DiagnosticsReport.section(probe.title) {
@@ -140,10 +188,12 @@ object ShellDiagnostics {
         .take(REGISTRY_LINES)
         .map { clip(it) }
 
+    /** Lines that start a section for one phone or subscription in a dump, so the lines under it can be told apart. */
+    private val DUMP_HEADER = Regex("(?i)^(phone ?(id)?\\b|sub(scription)? ?id\\b|slot\\b|for phone\\b|config for\\b)")
+
     fun dumpLines(text: String): List<String> = text.lines()
         .map { it.trim() }
-        .filter { INTERESTING_KEY.containsMatchIn(it) }
-        .distinct()
+        .filter { INTERESTING_KEY.containsMatchIn(it) || DUMP_HEADER.containsMatchIn(it) }
         .take(DUMP_LINES)
         .map { clip(it) }
 

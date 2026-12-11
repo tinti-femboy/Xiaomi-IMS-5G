@@ -95,8 +95,11 @@ object TransportSelfTest {
 
     private fun serviceStateText(state: ServiceState?): String = if (state == null) "null (nothing came back)" else "state ${state.state}"
 
-    /** The lines of the "Transport self-test" section. [slot] is the SIM's slot index, null when it is not known. */
-    fun run(context: Context, subscriptionId: Int?, slot: Int?): List<String> = buildList {
+    /**
+     * The lines of the "Transport self-test" section. [slot] is the SIM's slot index, null when it is not known.
+     * [appPath] makes the calls the app itself makes (through its own interfaces) and says what each returned.
+     */
+    fun run(context: Context, subscriptionId: Int?, slot: Int?, appPath: () -> List<String> = { emptyList() }): List<String> = buildList {
         add("Route under test: ${PrivilegeManager.activeMode}. \"wrapped\" is the route this app reads through; \"direct\" is a call made as this app.")
         val carrierConfig = ServiceManager.getService("carrier_config")
         val phone = ServiceManager.getService("phone")
@@ -175,5 +178,11 @@ object TransportSelfTest {
         }
 
         add("Reading: ${explain(reading(forwarding, directName, typedAnswered))}")
+
+        val own = runCatching(appPath).getOrElse { listOf("the app's own calls could not be made: ${DiagnosticsReport.brief(it, frames = 1)}") }
+        if (own.isNotEmpty()) {
+            add("The app's own path (what Home and Fix 5G read through; compare with the calls above):")
+            own.forEach { add("  $it") }
+        }
     }
 }

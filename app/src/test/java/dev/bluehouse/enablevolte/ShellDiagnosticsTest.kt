@@ -50,7 +50,7 @@ class ShellDiagnosticsTest {
     @Test
     fun theCarrierConfigDumpAndTheImsDumpAreCutDownToTheirInterestingLines() {
         assertEquals(
-            listOf("carrier_volte_available_bool = true", "vonr_enabled_bool = true"),
+            listOf("carrier_volte_available_bool = true", "vonr_enabled_bool = true", "carrier_volte_available_bool = true"),
             ShellDiagnostics.dumpLines("x = 1\ncarrier_volte_available_bool = true\n  vonr_enabled_bool = true\ncarrier_volte_available_bool = true"),
         )
         assertEquals(
@@ -140,11 +140,51 @@ class ShellDiagnosticsTest {
 
     @Test
     fun theProbesAskForTheSlotOfTheSimAndStayInsideTheAllowedSlots() {
-        val probes = ShellDiagnostics.probes(1)
+        val probes = ShellDiagnostics.probes(1, userBuild = false)
         assertTrue(probes.all { it.title.startsWith("Shizuku shell:") })
         assertTrue(probes.any { it.script == "cmd phone cc get-value -s 1" })
+        assertTrue(probes.any { it.script == "cmd phone get-allowed-network-types-for-users -s 1" })
         assertTrue(probes.any { it.script.startsWith("logcat -b radio") })
-        assertTrue(ShellDiagnostics.probes(null).any { it.script == "cmd phone cc get-value -s 0" })
-        assertTrue(ShellDiagnostics.probes(99).any { it.script == "cmd phone cc get-value -s 9" })
+        assertTrue(ShellDiagnostics.probes(null, userBuild = false).any { it.script == "cmd phone cc get-value -s 0" })
+        assertTrue(ShellDiagnostics.probes(99, userBuild = false).any { it.script == "cmd phone cc get-value -s 9" })
+    }
+
+    @Test
+    fun aUserBuildGetsAnExplanationInsteadOfACommandAndroidWillRefuse() {
+        val probes = ShellDiagnostics.probes(1, userBuild = true)
+        assertTrue(probes.none { it.script.contains("cc get-value") })
+        val note = probes.single { it.script.startsWith("echo 'Not run: Android refuses `cmd phone cc`") }
+        assertTrue(note.title.contains("cmd phone cc"))
+        // The network-type read does not depend on the build type.
+        assertTrue(probes.any { it.script == "cmd phone get-allowed-network-types-for-users -s 1" })
+    }
+
+    @Test
+    fun everyProbeHasItsOwnTitleSoOneSectionCannotHideAnother() {
+        val titles = ShellDiagnostics.probes(1, userBuild = false).map { it.title }
+        assertEquals(titles.size, titles.toSet().size)
+        assertTrue(titles.any { it.contains("modem carrier profiles") })
+        assertTrue(titles.any { it.contains("network-mode settings") })
+        assertTrue(titles.any { it.contains("Qualcomm and Xiaomi") })
+    }
+
+    @Test
+    fun theCarrierConfigDumpKeepsTheLinesThatNameThePhoneAndSubscription() {
+        val text = listOf(
+            "Phone Id = 0, subId = 1",
+            "carrier_volte_available_bool = false",
+            "Phone Id = 1, subId = 2",
+            "carrier_volte_available_bool = true",
+            "unrelated = 3",
+        ).joinToString("\n")
+        assertEquals(
+            listOf(
+                "Phone Id = 0, subId = 1",
+                "carrier_volte_available_bool = false",
+                "Phone Id = 1, subId = 2",
+                "carrier_volte_available_bool = true",
+            ),
+            ShellDiagnostics.dumpLines(text),
+        )
     }
 }

@@ -25,6 +25,12 @@ object ShizukuShell {
         false
     }
 
+    /**
+     * `cmd phone cc` (the carrier-config command) can be used: Shizuku answers, and the ROM is not built as "user".
+     * Android's own source refuses that command on a user build, even to root.
+     */
+    fun carrierConfigCommandUsable(): Boolean = available() && android.os.Build.TYPE != "user"
+
     /** The server's user id: 0 for root, 2000 for the adb shell. Null when it cannot be read. */
     fun serverUid(): Int? = runCatching { Shizuku.getUid() }.getOrNull()
 
@@ -51,8 +57,16 @@ object ShizukuShell {
 
     private val launcher = ProcessLauncher(start = { argv -> start(argv) }, waitFor = { process, millis -> waitFor(process, millis) })
 
+    /**
+     * One command at a time. Started side by side on a Xiaomi 12, the commands came back with each other's output
+     * (the text of one command under the heading of another) or with none at all.
+     */
+    private val oneAtATime = Any()
+
     /** Runs the argument list as the Shizuku user. */
-    val runner: CommandRunner = CommandRunner { argv, timeoutMs, maxChars -> runThrough(launcher, argv, timeoutMs, maxChars) }
+    val runner: CommandRunner = CommandRunner { argv, timeoutMs, maxChars ->
+        synchronized(oneAtATime) { runThrough(launcher, argv, timeoutMs, maxChars) }
+    }
 
     /**
      * The arguments that run [text] as a shell script with its error output merged into the normal
