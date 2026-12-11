@@ -168,8 +168,8 @@ object RootProbe {
     }
 
     fun explain(reading: Reading, appLabel: String): String = when (reading) {
-        Reading.WORKS -> "su works from a plain process (uid 0), so root itself is fine. The app's own root start-up " +
-            "failed anyway: the line 'Last root start-up error' above says why. Send me this report."
+        Reading.WORKS -> "su works from a plain process (uid 0), so root itself is fine. If the app's own root " +
+            "service did not start, the line 'Last root start-up error' above says why."
         Reading.NOT_FOUND -> "no su binary can be reached by this app. Either the phone is not rooted, root is hidden from " +
             "this app, or the root manager has not authorised it yet: KernelSU and APatch hide su from every app that is " +
             "not on their Superuser list, and Magisk hides it from apps on its DenyList. In the root manager, open " +

@@ -235,6 +235,7 @@ object DiagnosticsCollector {
             "Root service ready: ${PrivilegeManager.isRootReady()}" +
                 (PrivilegeManager.rootRoute?.let { " (started through ${it.label})" } ?: ""),
         )
+        PrivilegeManager.rootForwardingNote()?.let { add(it) }
         add("Last root start-up error: ${PrivilegeManager.lastRootFailure(context) ?: "none recorded by this build"}")
         add(shizukuLine())
         add("Re-apply Shizuku settings after a restart: ${ShizukuBootReapply.isEnabled(context)}")

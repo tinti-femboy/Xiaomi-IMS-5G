@@ -241,4 +241,30 @@ class ShizukuRootShellTest {
         )
         assertFalse(rootStartFailureText(listOf(RootRoute.SU to "x")).contains("Shizuku"))
     }
+
+    @Test
+    fun aForwardedBinderWithNoNameDoesNotAnswer() {
+        val name = "com.android.internal.telephony.ITelephony"
+        assertFalse(forwardedBinderAnswers(null, name))
+        assertFalse(forwardedBinderAnswers("", name))
+        assertFalse(forwardedBinderAnswers("com.android.internal.telephony.ISub", name))
+        assertTrue(forwardedBinderAnswers(name, name))
+    }
+
+    @Test
+    fun aForwardedBinderIsTrustedWhenTheDirectOneCouldNotBeAsked() {
+        assertTrue(forwardedBinderAnswers("com.android.internal.telephony.ISub", null))
+        assertTrue(forwardedBinderAnswers("com.android.internal.telephony.ISub", ""))
+        assertFalse(forwardedBinderAnswers(null, null))
+    }
+
+    @Test
+    fun theDiagnosticsNameOnlyTheServicesThatWereReplaced() {
+        assertEquals(null, rootForwardingLine(emptyMap()))
+        assertEquals(null, rootForwardingLine(mapOf("phone" to true, "isub" to true)))
+        val line = rootForwardingLine(mapOf("phone" to false, "carrier_config" to false, "isub" to true))
+        assertTrue(line!!.contains("carrier_config, phone"))
+        assertFalse(line.contains("isub"))
+        assertTrue(line.contains("through Shizuku"))
+    }
 }

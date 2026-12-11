@@ -331,6 +331,7 @@ object PrivilegeManager {
                 // It answered: the saved profile may still take a while to reapply, and that is not a failure to start.
                 cancelRootServiceTimeout()
                 rootBridge = IPrivilegedService.Stub.asInterface(service)
+                forwardingVerdicts.clear()
                 val ready = isRootReady()
                 Log.i(TAG, "Root service connected: component=$name ready=$ready")
                 if (!ready) rootBridge = null
@@ -455,6 +456,7 @@ object PrivilegeManager {
             )
         }
         if (!ready) {
+            forwardingVerdicts.clear()
             rootBridge = null
             rootConnection = null
             rootRoute = null
@@ -493,11 +495,30 @@ object PrivilegeManager {
         return IWifiManager.Stub.asInterface(ShizukuBinderWrapper(directBinder))
     }
 
+    /**
+     * Per service: whether the Binder the root process forwards answers. On a phone where it does not (every reply
+     * comes back empty), Shizuku's root is used for that service when it is there. Cleared whenever root restarts.
+     */
+    private val forwardingVerdicts = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    internal fun rootForwardingNote(): String? = rootForwardingLine(forwardingVerdicts)
+
+    private fun descriptorOf(binder: IBinder): String? = runCatching { binder.interfaceDescriptor }.getOrNull()
+
+    private fun rootForwarded(name: String, directBinder: IBinder): IBinder {
+        val forwarded = rootBridge?.getSystemService(name) ?: error("Root service is not connected")
+        val answers = forwardingVerdicts.getOrPut(name) {
+            forwardedBinderAnswers(descriptorOf(forwarded), descriptorOf(directBinder))
+        }
+        if (answers) return forwarded
+        if (!ShizukuShell.available()) return forwarded
+        Log.w(TAG, "The root service gave an empty reply for $name; using Shizuku's root for it")
+        return ShizukuBinderWrapper(directBinder)
+    }
+
     fun wrapService(name: String, directBinder: IBinder): IBinder =
         when (activeMode) {
-            PrivilegeMode.ROOT ->
-                rootBridge?.getSystemService(name)
-                    ?: error("Root service is not connected")
+            PrivilegeMode.ROOT -> rootForwarded(name, directBinder)
             PrivilegeMode.SHIZUKU -> ShizukuBinderWrapper(directBinder)
         }
 }

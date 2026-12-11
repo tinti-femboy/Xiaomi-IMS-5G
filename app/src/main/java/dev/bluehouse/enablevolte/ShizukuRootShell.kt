@@ -74,3 +74,19 @@ internal fun rootServiceTimeoutText(route: RootRoute?, seconds: Long): String =
     "Root could not start: a root shell opened (${route?.label ?: "su"}), but the root service did not answer within " +
         "$seconds seconds. Close the app from the recent apps list and open it again before another try, because the " +
         "unfinished start can block the next one. Shizuku mode needs none of this."
+
+/**
+ * Whether a service Binder handed out by the root process answers. A Binder that exists but returns an empty reply
+ * to the plainest request (its own interface name) answers nothing else either, so every read through it is blank.
+ * [expected] is the name the same service gives to this app directly; an empty one means it could not be asked.
+ */
+internal fun forwardedBinderAnswers(descriptor: String?, expected: String?): Boolean =
+    !descriptor.isNullOrEmpty() && (expected.isNullOrEmpty() || descriptor == expected)
+
+/** One line for the diagnostics: which services reach the phone through Shizuku instead of the root process. */
+internal fun rootForwardingLine(verdicts: Map<String, Boolean>): String? {
+    val replaced = verdicts.filterValues { !it }.keys.sorted()
+    if (replaced.isEmpty()) return null
+    return "Root service replies were empty for ${replaced.joinToString(", ")}; this app reads and writes those " +
+        "through Shizuku (which also runs as root) instead."
+}
