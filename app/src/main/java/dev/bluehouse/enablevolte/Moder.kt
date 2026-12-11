@@ -33,6 +33,7 @@ import android.telephony.NetworkRegistrationInfo
 import android.telephony.RadioAccessSpecifier
 import android.telephony.ServiceState
 import android.telephony.SubscriptionInfo
+import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import android.telephony.TelephonyFrameworkInitializer
 import android.util.Log
@@ -2390,13 +2391,17 @@ class SubscriptionModer(
     }
 
     /**
-     * The slot of this subscription. On phones other than Pixels the subscription list is asked first, because the
-     * single lookup can come back as 0 through Shizuku whatever the slot is, which points every slot-based call at
-     * the wrong SIM; each entry of the list names its own slot.
+     * The slot of this subscription. On phones other than Pixels it is asked the plain way first, then from the
+     * subscription list, because the single lookup can come back as 0 through Shizuku or the root service whatever the
+     * slot is, which points every slot-based call at the wrong SIM; each entry of the list names its own slot.
      */
     val simSlotIndex: Int
         get() {
             if (!DeviceProfiles.current.isTensorPixel) {
+                // First the plain SubscriptionManager call, made as this app: it does not go through Root or Shizuku,
+                // so it cannot come back as 0 the way a forwarded lookup did in Root mode ("No valid subscription").
+                val plain = runCatching { SubscriptionManager.getSlotIndex(subscriptionId) }.getOrNull()
+                if (plain != null && plain >= 0) return plain
                 val listed = runCatching {
                     CarrierModer(context).subscriptions.firstOrNull { it.subscriptionId == subscriptionId }?.simSlotIndex
                 }.getOrNull()
