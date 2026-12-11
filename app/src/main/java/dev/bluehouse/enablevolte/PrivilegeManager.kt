@@ -5,7 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.net.wifi.IWifiManager
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.ServiceManager
 import android.util.Log
 import com.topjohnwu.superuser.Shell
@@ -40,6 +42,26 @@ object PrivilegeManager {
     @Volatile
     var activeMode: PrivilegeMode = PrivilegeMode.SHIZUKU
         private set
+
+    /** How the running root service was started, for the shared diagnostics. Null while root is not running. */
+    @Volatile
+    internal var rootRoute: RootRoute? = null
+        private set
+
+    private const val SHIZUKU_SHELL_SECONDS = 10L
+    private const val SU_SHELL_SECONDS = 30L
+
+    /** How long a root shell that opened has to produce the root service before the person is told it did not. */
+    private const val ROOT_SERVICE_SECONDS = 20L
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private var rootServiceTimeout: Runnable? = null
+
+    /** What one try at a root shell gave: the shell, or why there is none. Each route is tried in order. */
+    private class RootShellOutcome(
+        val shell: Shell?,
+        val route: RootRoute?,
+        val failures: List<Pair<RootRoute, String?>>,
+    )
 
     /**
      * Why the last attempt to start root failed, with the time, kept for the shared diagnostics.
@@ -252,37 +274,62 @@ object PrivilegeManager {
         reapplyPersistedConfig: Boolean,
     ) {
         Thread {
-            val opened = runCatching {
-                Shell.Builder.create()
-                    .setContext(context.applicationContext)
-                    .setTimeout(30)
-                    .build(*rootShellCommand())
-            }
+            val outcome = openRootShell(context)
             context.mainExecutor.execute {
-                val shell = opened.getOrNull()
-                if (shell?.isRoot != true) {
-                    Thread { runCatching { shell?.waitAndClose(2, TimeUnit.SECONDS) } }.start()
-                    Log.w(TAG, "Root shell startup failed", opened.exceptionOrNull())
+                val shell = outcome.shell
+                if (shell == null) {
                     finishRootConnection(
                         ready = false,
-                        error = rootShellFailureText(opened.exceptionOrNull()?.message),
-                        detail = opened.exceptionOrNull()?.let { DiagnosticsReport.brief(it, frames = 0) }
-                            ?: "a shell started but su did not return UID 0",
+                        error = rootStartFailureText(outcome.failures),
+                        detail = outcome.failures.joinToString("; ") { "${it.first.label}: ${it.second}" },
                     )
                     return@execute
                 }
-                bindRootService(context, reapplyPersistedConfig, shell)
+                rootRoute = outcome.route
+                bindRootService(context, reapplyPersistedConfig, shell, outcome.route)
             }
         }.start()
+    }
+
+    /**
+     * Asks for a root shell by each route in turn and stops at the first that gives one. Shizuku's root shell comes
+     * first when it is available: it needs no prompt, so it cannot wait on one that never appears.
+     */
+    private fun openRootShell(context: Context): RootShellOutcome {
+        val failures = mutableListOf<Pair<RootRoute, String?>>()
+        for (route in rootRoutes(ShizukuShell.rootAvailable())) {
+            val opened = runCatching {
+                val builder = Shell.Builder.create().setContext(context.applicationContext)
+                when (route) {
+                    RootRoute.SHIZUKU -> builder.setTimeout(SHIZUKU_SHELL_SECONDS).build(ShizukuShell.openShell())
+                    RootRoute.SU -> builder.setTimeout(SU_SHELL_SECONDS).build(*rootShellCommand())
+                }
+            }
+            val shell = opened.getOrNull()
+            if (shell?.isRoot == true) return RootShellOutcome(shell, route, failures)
+            Thread { runCatching { shell?.waitAndClose(2, TimeUnit.SECONDS) } }.start()
+            Log.w(TAG, "Root shell through ${route.label} failed", opened.exceptionOrNull())
+            val reason = opened.exceptionOrNull()?.let { DiagnosticsReport.brief(it, frames = 0) }
+                ?: "a shell started but it was not UID 0"
+            failures += route to reason
+        }
+        return RootShellOutcome(null, null, failures)
     }
 
     private fun bindRootService(
         context: Context,
         reapplyPersistedConfig: Boolean,
         shell: Shell,
+        route: RootRoute?,
     ) {
         val connection = object : ServiceConnection {
+            // A connection that was given up on (timed out, or the person left Root mode) must not answer late.
+            private val stale get() = rootConnection !== this
+
             override fun onServiceConnected(name: ComponentName, service: IBinder) {
+                if (stale) return
+                // It answered: the saved profile may still take a while to reapply, and that is not a failure to start.
+                cancelRootServiceTimeout()
                 rootBridge = IPrivilegedService.Stub.asInterface(service)
                 val ready = isRootReady()
                 Log.i(TAG, "Root service connected: component=$name ready=$ready")
@@ -295,6 +342,7 @@ object PrivilegeManager {
             }
 
             override fun onServiceDisconnected(name: ComponentName) {
+                if (stale) return
                 Log.w(TAG, "Root service disconnected: $name")
                 rootBridge = null
                 rootConnection = null
@@ -303,6 +351,7 @@ object PrivilegeManager {
             }
 
             override fun onNullBinding(name: ComponentName) {
+                if (stale) return
                 rootBridge = null
                 rootConnection = null
                 finishRootConnection(
@@ -313,6 +362,7 @@ object PrivilegeManager {
             }
 
             override fun onBindingDied(name: ComponentName) {
+                if (stale) return
                 Log.w(TAG, "Root service binding died: $name")
                 rootBridge = null
                 rootConnection = null
@@ -321,6 +371,7 @@ object PrivilegeManager {
             }
         }
         rootConnection = connection
+        armRootServiceTimeout(connection, route)
         runCatching {
             val intent = Intent(context, PrivilegedService::class.java)
             // Execute the launch task on the verified shell; RootService.bind() would create
@@ -347,6 +398,26 @@ object PrivilegeManager {
         }
     }
 
+    /**
+     * A root shell that opened does not guarantee a root service: nothing tells libsu's caller when the process it
+     * started never reports back. Without this the dialog would stay on "Connecting" for good.
+     */
+    private fun armRootServiceTimeout(connection: ServiceConnection, route: RootRoute?) {
+        val timeout = Runnable {
+            if (rootConnection !== connection) return@Runnable
+            Log.w(TAG, "The root service did not answer within $ROOT_SERVICE_SECONDS seconds (${route?.label})")
+            runCatching { RootService.unbind(connection) }
+            finishRootConnection(false, rootServiceTimeoutText(route, ROOT_SERVICE_SECONDS))
+        }
+        rootServiceTimeout = timeout
+        mainHandler.postDelayed(timeout, ROOT_SERVICE_SECONDS * 1000)
+    }
+
+    private fun cancelRootServiceTimeout() {
+        rootServiceTimeout?.let(mainHandler::removeCallbacks)
+        rootServiceTimeout = null
+    }
+
     private fun completeRootConnection(
         context: Context,
         reapplyPersistedConfig: Boolean,
@@ -371,6 +442,7 @@ object PrivilegeManager {
     }
 
     private fun finishRootConnection(ready: Boolean, error: String?, detail: String? = null, record: Boolean = true) {
+        cancelRootServiceTimeout()
         if (ready) {
             rememberRootFailure(null)
         } else if (record) {
@@ -385,6 +457,7 @@ object PrivilegeManager {
         if (!ready) {
             rootBridge = null
             rootConnection = null
+            rootRoute = null
             InterfaceCache.cache.clear()
         }
         val connectionResult = RootConnectionResult(ready, error)

@@ -593,49 +593,4 @@ object ReleaseChangelogCatalog {
                 )
             else -> null
         }
-
-    fun fromReleaseNotes(
-        version: String,
-        notes: String,
-    ): InstalledChangelog? {
-        val items =
-            notes
-                .lineSequence()
-                .map(String::trim)
-                .filter { it.startsWith("- ") || it.startsWith("* ") }
-                .map { it.drop(2).trim() }
-                .filter(String::isNotBlank)
-                .map { line ->
-                    val titleMatch = Regex("^\\*\\*(.+?)\\*\\*[:—-]?\\s*(.*)$").find(line)
-                    val title = titleMatch?.groupValues?.get(1)?.trim()?.trimEnd(':', '—', '-')
-                        ?: line.substringBefore(":").trim().take(72)
-                    val detail = titleMatch?.groupValues?.get(2)?.trim().orEmpty()
-                        .ifBlank {
-                            line.substringAfter(":", missingDelimiterValue = line).trim()
-                        }
-                    ChangelogItem(
-                        title = title,
-                        detail = detail.takeIf { it != title }.orEmpty(),
-                        tone = toneFor("$title $detail"),
-                    )
-                }
-                .take(10)
-                .toList()
-        return items.takeIf(List<*>::isNotEmpty)?.let {
-            InstalledChangelog(version.removePrefix("v"), it)
-        }
-    }
-
-    private fun toneFor(value: String): ChangelogTone {
-        val normalized = value.lowercase()
-        return when {
-            listOf("warning", "important", "root", "shizuku", "safety").any(normalized::contains) ->
-                ChangelogTone.IMPORTANT
-            listOf("fix", "crash", "restore", "correct").any(normalized::contains) ->
-                ChangelogTone.FIX
-            listOf("improve", "redesign", "refine", "report").any(normalized::contains) ->
-                ChangelogTone.IMPROVEMENT
-            else -> ChangelogTone.FEATURE
-        }
-    }
 }

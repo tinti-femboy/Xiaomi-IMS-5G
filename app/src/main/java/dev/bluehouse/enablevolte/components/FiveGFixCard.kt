@@ -145,7 +145,7 @@ private fun TensorFixContent(
             Spacer(Modifier.size(6.dp))
             TonalPillButton(
                 "Open the root & 5G guide",
-                { dev.bluehouse.enablevolte.UpdateManager.open(context, dev.bluehouse.enablevolte.pages.GUIDE_URL) },
+                { dev.bluehouse.enablevolte.AppLinks.open(context, dev.bluehouse.enablevolte.pages.GUIDE_URL) },
                 Modifier.fillMaxWidth(),
             )
         }

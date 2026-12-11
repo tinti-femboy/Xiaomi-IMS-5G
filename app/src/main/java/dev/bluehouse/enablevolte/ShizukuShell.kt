@@ -34,6 +34,9 @@ object ShizukuShell {
     /** The server's user id: 0 for root, 2000 for the adb shell. Null when it cannot be read. */
     fun serverUid(): Int? = runCatching { Shizuku.getUid() }.getOrNull()
 
+    /** Shizuku is usable and its server runs as root, so a shell started through it is a root shell. */
+    fun rootAvailable(): Boolean = available() && serverUid() == 0
+
     /** Shizuku's API keeps this method private since 13.1, so it is reached by name. */
     private val newProcess by lazy {
         Shizuku::class.java
@@ -45,6 +48,15 @@ object ShizukuShell {
         newProcess.invoke(null, argv.toTypedArray(), null, null) as Process
     } catch (error: InvocationTargetException) {
         throw error.targetException ?: error
+    }
+
+    /**
+     * An interactive shell as the Shizuku user, wrapped so libsu accepts it as a shell (see [RemoteShellProcess]).
+     * With a root server this is a root shell: root mode starts its service in it without su.
+     */
+    fun openShell(): Process {
+        val remote = start(listOf(SHELL))
+        return RemoteShellProcess(remote) { (remote as? ShizukuRemoteProcess)?.alive() ?: remote.isAlive }
     }
 
     /** A remote process does not answer the plain waitFor(timeout): Shizuku offers its own. */

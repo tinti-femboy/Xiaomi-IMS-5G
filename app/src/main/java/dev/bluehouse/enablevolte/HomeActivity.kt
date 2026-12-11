@@ -1,21 +1,15 @@
 package dev.bluehouse.enablevolte
 
 import dev.bluehouse.enablevolte.ui.icons.AppIcons
-import android.Manifest
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
 import android.telephony.SubscriptionInfo
 import android.util.Log
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -135,21 +129,6 @@ data class Screen(
 val NavDestination.depth: Int get() = this.route?.let { route -> route.count { it == '/' } + 1 } ?: 0
 
 class HomeActivity : ComponentActivity() {
-    companion object {
-        const val EXTRA_OPEN_UPDATES = "open_updates"
-        const val EXTRA_INSTALL_DOWNLOADED_UPDATE = "install_downloaded_update"
-    }
-
-    private val notificationPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-            UpdateNotificationScheduler.initialize(this)
-        }
-    private val unknownSourcesLauncher =
-        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            continueDownloadedUpdateInstall()
-        }
-    private var navigationRequest by mutableStateOf<String?>(null)
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -166,84 +145,9 @@ class HomeActivity : ComponentActivity() {
                             themeMode = it
                             ThemeMode.save(this@HomeActivity, it)
                         },
-                        startDestination = if (intent.getBooleanExtra(EXTRA_OPEN_UPDATES, false)) {
-                            "home/about"
-                        } else {
-                            "home"
-                        },
-                        navigationRequest = navigationRequest,
-                        onNavigationRequestHandled = { navigationRequest = null },
                     )
                 }
             }
-        }
-        configureUpdateNotifications()
-        handleUpdateIntent(intent)
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        if (intent.getBooleanExtra(EXTRA_OPEN_UPDATES, false)) {
-            intent.removeExtra(EXTRA_OPEN_UPDATES)
-            navigationRequest = "home/about"
-        } else {
-            handleUpdateIntent(intent)
-        }
-    }
-
-    private fun configureUpdateNotifications() {
-        UpdateNotificationScheduler.initialize(this)
-        if (
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
-        val prefs = getSharedPreferences("github_updater", MODE_PRIVATE)
-        val permissionPromptKey = "notification_permission_asked"
-        if (prefs.getBoolean(permissionPromptKey, false)) return
-        android.app.AlertDialog.Builder(this)
-            .setTitle(R.string.update_notification_permission_title)
-            .setMessage(R.string.update_notification_permission_message)
-            .setPositiveButton(R.string.allow_notifications) { _, _ ->
-                prefs.edit().putBoolean(permissionPromptKey, true).apply()
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-            .setNegativeButton(R.string.not_now) { _, _ ->
-                prefs.edit().putBoolean(permissionPromptKey, true).apply()
-            }
-            .show()
-    }
-
-    private fun handleUpdateIntent(intent: Intent?) {
-        if (intent?.getBooleanExtra(EXTRA_INSTALL_DOWNLOADED_UPDATE, false) != true) return
-        intent.removeExtra(EXTRA_INSTALL_DOWNLOADED_UPDATE)
-        if (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !packageManager.canRequestPackageInstalls()
-        ) {
-            Toast.makeText(this, R.string.install_permission_needed, Toast.LENGTH_LONG).show()
-            unknownSourcesLauncher.launch(
-                Intent(
-                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:$packageName"),
-                ),
-            )
-        } else {
-            continueDownloadedUpdateInstall()
-        }
-    }
-
-    private fun continueDownloadedUpdateInstall() {
-        if (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !packageManager.canRequestPackageInstalls()
-        ) {
-            return
-        }
-        if (!UpdateManager.installDownloadedUpdate(this)) {
-            Toast.makeText(this, R.string.installer_unavailable, Toast.LENGTH_LONG).show()
         }
     }
 }
@@ -254,9 +158,6 @@ class HomeActivity : ComponentActivity() {
 fun PixelIMSApp(
     themeMode: ThemeMode = ThemeMode.SYSTEM,
     onThemeModeChange: (ThemeMode) -> Unit = {},
-    startDestination: String = "home",
-    navigationRequest: String? = null,
-    onNavigationRequestHandled: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val navController = rememberNavController()
@@ -279,7 +180,7 @@ fun PixelIMSApp(
     var rootGranted by remember { mutableStateOf(PrivilegeManager.isRootReady()) }
     val osDistribution = remember { OsDistributionDetector.detect(context) }
     var showShizukuRegionalWarning by rememberSaveable { mutableStateOf(false) }
-    var whatsNew by remember { mutableStateOf(UpdateManager.changelogToShow(context)) }
+    var whatsNew by remember { mutableStateOf(WhatsNewStore.changelogToShow(context)) }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(selectedPrivilegeMode, osDistribution.name) {
@@ -290,15 +191,6 @@ fun PixelIMSApp(
             if (!preferences.getBoolean(warningKey, false)) {
                 showShizukuRegionalWarning = true
             }
-        }
-    }
-
-    LaunchedEffect(navigationRequest) {
-        navigationRequest?.let { route ->
-            navController.navigate(route) {
-                launchSingleTop = true
-            }
-            onNavigationRequestHandled()
         }
     }
 
@@ -391,9 +283,7 @@ fun PixelIMSApp(
                     )
                     // Shizuku started from Magisk runs as root. Say so, and offer the one thing that makes Root mode work
                     // without the prompt that cannot appear: the same database row the prompt would have written.
-                    val shizukuIsRoot = remember(privilegeError, privilegeConnecting) {
-                        ShizukuShell.available() && ShizukuShell.serverUid() == 0
-                    }
+                    val shizukuIsRoot = remember(privilegeError, privilegeConnecting) { ShizukuShell.rootAvailable() }
                     if (shizukuIsRoot && !privilegeConnecting) {
                         Text(
                             stringResource(R.string.root_via_shizuku_note),
@@ -482,7 +372,7 @@ fun PixelIMSApp(
             WhatsNewDialog(
                 changelog = changelog,
                 onDismiss = {
-                    UpdateManager.markChangelogShown(context, BuildConfig.VERSION_NAME)
+                    WhatsNewStore.markShown(context, BuildConfig.VERSION_NAME)
                     whatsNew = null
                 },
             )
@@ -675,7 +565,7 @@ fun PixelIMSApp(
                     // pages push in from the right and pop back, as on iOS.
                     NavHost(
                         navController,
-                        startDestination = startDestination,
+                        startDestination = "home",
                         Modifier.padding(top = if (onTab) 0.dp else innerPadding.calculateTopPadding(), bottom = if (barVisible) 0.dp else bottomInset),
                         enterTransition = {
                             if (targetState.destination.route in TAB_ROUTES && initialState.destination.route in TAB_ROUTES) {

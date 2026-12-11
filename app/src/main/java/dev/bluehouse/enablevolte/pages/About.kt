@@ -1,10 +1,6 @@
 package dev.bluehouse.enablevolte.pages
 
 import android.app.Activity
-import android.app.DownloadManager
-import android.content.Intent
-import android.provider.Settings
-import android.text.format.Formatter
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -17,11 +13,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -34,15 +28,14 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import dev.bluehouse.enablevolte.AppLinks
 import dev.bluehouse.enablevolte.BuildConfig
 import dev.bluehouse.enablevolte.CarrierModer
 import dev.bluehouse.enablevolte.ImsStatusBarController
 import dev.bluehouse.enablevolte.PrivilegeManager
 import dev.bluehouse.enablevolte.PrivilegeMode
 import dev.bluehouse.enablevolte.R
-import dev.bluehouse.enablevolte.ReleaseInfo
-import dev.bluehouse.enablevolte.UpdateDownloadProgress
-import dev.bluehouse.enablevolte.UpdateManager
+import dev.bluehouse.enablevolte.WhatsNewStore
 import dev.bluehouse.enablevolte.components.BrandBlue
 import dev.bluehouse.enablevolte.components.BuiltBy
 import dev.bluehouse.enablevolte.components.Chevron
@@ -54,21 +47,12 @@ import dev.bluehouse.enablevolte.components.IconRowDivider
 import dev.bluehouse.enablevolte.components.IconTile
 import dev.bluehouse.enablevolte.components.IosColors
 import dev.bluehouse.enablevolte.components.ListRow
-import dev.bluehouse.enablevolte.components.MeterBar
 import dev.bluehouse.enablevolte.components.NnMark
-import dev.bluehouse.enablevolte.components.NoteBox
 import dev.bluehouse.enablevolte.components.PageEnd
-import dev.bluehouse.enablevolte.components.PrimaryPillButton
 import dev.bluehouse.enablevolte.components.RowValue
-import dev.bluehouse.enablevolte.components.StatusTone
-import dev.bluehouse.enablevolte.components.TonalPillButton
 import dev.bluehouse.enablevolte.components.WhatsNewDialog
 import dev.bluehouse.enablevolte.ui.icons.AppIcons
 import dev.bluehouse.enablevolte.ui.theme.IosType
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 private const val GITHUB_PROFILE = "https://github.com/barrylk"
 private const val FACEBOOK_PROFILE = "https://www.facebook.com/nirmalafromslk/"
@@ -84,46 +68,10 @@ const val GUIDE_URL = "https://barrylk.github.io/pixel-ims-5g-guide/"
 @Composable
 fun About() {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var checking by rememberSaveable { mutableStateOf(false) }
-    var status by rememberSaveable { mutableStateOf(context.getString(R.string.update_not_checked)) }
-    var release by remember { mutableStateOf<ReleaseInfo?>(null) }
-    var downloadId by rememberSaveable { mutableStateOf(UpdateManager.activeDownloadId(context)) }
-    var downloadProgress by remember { mutableStateOf<UpdateDownloadProgress?>(null) }
     var showCurrentChangelog by rememberSaveable { mutableStateOf(false) }
     var statusIndicatorsEnabled by rememberSaveable { mutableStateOf(ImsStatusBarController.isEnabled(context)) }
-    val currentChangelog = remember { UpdateManager.currentChangelog(context) }
-    val open: (String) -> Unit = { UpdateManager.open(context, it) }
-
-    fun checkUpdates() {
-        checking = true
-        scope.launch {
-            try {
-                val latest = withContext(Dispatchers.IO) { UpdateManager.latestRelease() }
-                release = latest
-                status = if (UpdateManager.isNewer(latest.version)) {
-                    context.getString(R.string.update_available, latest.version)
-                } else {
-                    context.getString(R.string.up_to_date, BuildConfig.VERSION_NAME)
-                }
-            } catch (e: Exception) {
-                status = context.getString(R.string.update_check_failed, e.message ?: "Unknown error")
-            } finally {
-                checking = false
-            }
-        }
-    }
-
-    LaunchedEffect(Unit) { checkUpdates() }
-    LaunchedEffect(downloadId) {
-        if (downloadId < 0) return@LaunchedEffect
-        while (true) {
-            val progress = withContext(Dispatchers.IO) { UpdateManager.downloadProgress(context, downloadId) }
-            downloadProgress = progress
-            if (progress == null || progress.status == DownloadManager.STATUS_SUCCESSFUL || progress.status == DownloadManager.STATUS_FAILED) break
-            delay(500)
-        }
-    }
+    val currentChangelog = remember { WhatsNewStore.currentChangelog() }
+    val open: (String) -> Unit = { AppLinks.open(context, it) }
 
     Column(
         modifier = Modifier.padding(horizontal = 16.dp).verticalScroll(rememberScrollState()),
@@ -219,14 +167,14 @@ fun About() {
             IconRowDivider()
             ListRow(
                 stringResource(R.string.report_bug),
-                onClick = { open(UpdateManager.ISSUES_URL) },
+                onClick = { open(AppLinks.ISSUES_URL) },
                 leading = { IconTile(AppIcons.Bug, IosColors.red) },
             ) { Chevron() }
         }
 
         SupportSections()
 
-        GroupLabel(stringResource(R.string.updates))
+        GroupLabel(stringResource(R.string.version_section))
         GroupCard {
             ListRow(stringResource(R.string.installed_version), leading = { IconTile(AppIcons.Package, IosColors.gray) }) {
                 RowValue(BuildConfig.VERSION_NAME)
@@ -238,58 +186,6 @@ fun About() {
                     onClick = { showCurrentChangelog = true },
                     leading = { IconTile(AppIcons.AutoAwesome, IosColors.orange) },
                 ) { Chevron() }
-            }
-            IconRowDivider()
-            ListRow(stringResource(R.string.update_status), subtitle = status, leading = { IconTile(AppIcons.Download, IosColors.blue) })
-            IconRowDivider()
-            ListRow(
-                stringResource(R.string.update_notification_settings),
-                onClick = {
-                    context.startActivity(
-                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName),
-                    )
-                },
-                leading = { IconTile(AppIcons.Bell, IosColors.red) },
-            ) { Chevron() }
-        }
-        TonalPillButton(
-            if (checking) stringResource(R.string.checking) else stringResource(R.string.check_updates),
-            { checkUpdates() },
-            Modifier.fillMaxWidth(),
-            enabled = !checking,
-        )
-        release?.takeIf { UpdateManager.isNewer(it.version) && it.apkUrl != null }?.let { available ->
-            val progress = downloadProgress
-            val downloadActive = progress?.status in setOf(
-                DownloadManager.STATUS_PENDING,
-                DownloadManager.STATUS_RUNNING,
-                DownloadManager.STATUS_PAUSED,
-            )
-            PrimaryPillButton(
-                stringResource(R.string.download_install),
-                {
-                    downloadId = UpdateManager.download(context, available)
-                    downloadProgress = null
-                    status = context.getString(R.string.update_downloading, available.version)
-                },
-                Modifier.fillMaxWidth(),
-                enabled = !downloadActive,
-            )
-            progress?.let { current ->
-                when (current.status) {
-                    DownloadManager.STATUS_RUNNING -> {
-                        MeterBar(current.fraction ?: 0f, MaterialTheme.colorScheme.primary)
-                        NoteBox(
-                            current.fraction?.let { context.getString(R.string.download_progress, (it * 100).toInt()) }
-                                ?: context.getString(R.string.download_progress_unknown, Formatter.formatFileSize(context, current.downloadedBytes)),
-                            StatusTone.ACCENT,
-                        )
-                    }
-                    DownloadManager.STATUS_PENDING -> NoteBox(stringResource(R.string.download_waiting), StatusTone.NEUTRAL)
-                    DownloadManager.STATUS_PAUSED -> NoteBox(stringResource(R.string.download_paused), StatusTone.WARNING)
-                    DownloadManager.STATUS_SUCCESSFUL -> NoteBox(stringResource(R.string.download_complete), StatusTone.SUCCESS)
-                    DownloadManager.STATUS_FAILED -> NoteBox(stringResource(R.string.download_failed, current.reason), StatusTone.DANGER)
-                }
             }
         }
 

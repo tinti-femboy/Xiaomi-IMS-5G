@@ -110,12 +110,8 @@ VoLTE status is verified via:
 2. User can also check via dialer codes: `*#*#4636#*#*` → Phone information → IMS Service Status
 
 ### Version Updates
-The app checks GitHub Releases API for updates:
-```kotlin
-getLatestAppVersion { latestVersion ->
-    // Compare with BuildConfig.VERSION_NAME
-}
-```
+The app does not look for updates. It makes no request to the original project's GitHub Releases, downloads no APK and
+shows no update notification. About shows the installed version and the changelog bundled in the app (`WhatsNewStore`).
 
 ## CI/CD
 

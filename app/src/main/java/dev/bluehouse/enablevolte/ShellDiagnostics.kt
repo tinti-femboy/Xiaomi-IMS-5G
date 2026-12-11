@@ -24,6 +24,7 @@ object ShellDiagnostics {
     private const val SETTINGS_LINES = 40
     private const val SERVICE_LINES = 100
     private const val QTI_LINES = 140
+    private const val MAGISK_LOG_LINES = 60
 
     /** Settings worth showing from `cc get-value` and `dumpsys carrier_config`. */
     val INTERESTING_KEY = Regex(
@@ -74,6 +75,7 @@ object ShellDiagnostics {
         val sim = (slot ?: 0).coerceIn(0, 9)
         return buildList {
             add(Probe("Shizuku shell: who it runs as", IDENTITY_SCRIPT) { plain(it) })
+            add(Probe("Shizuku shell: what Magisk's daemon logged about su (read only)", MAGISK_LOG_SCRIPT) { head(it, MAGISK_LOG_LINES) })
             add(Probe("Shizuku shell: allowed network types by `cmd phone` (slot $sim)", SaTrialScripts.read(sim)) { head(it, NETWORK_TYPE_LINES) })
             if (userBuild) {
                 add(Probe("Shizuku shell: carrier settings by `cmd phone cc` (slot $sim)", CC_REFUSED_SCRIPT) { plain(it) })
@@ -119,6 +121,14 @@ object ShellDiagnostics {
         echo "sdk: ${'$'}(getprop ro.build.version.sdk), build type: ${'$'}(getprop ro.build.type), debuggable: ${'$'}(getprop ro.debuggable)"
         echo "cmd phone: ${'$'}(cmd phone help 2>&1 | head -n 1)"
         """.trimIndent()
+
+    /**
+     * The log lines Magisk and its su wrote: a request waiting on a prompt, a refusal, an answer. The log is only read.
+     * Nothing prints when the buffers hold none, so the script says so.
+     */
+    internal val MAGISK_LOG_SCRIPT =
+        "lines=${'$'}(logcat -d -b main,system,crash 2>&1 | grep -i -E 'magisk|su: ' | tail -n $MAGISK_LOG_LINES); " +
+            "if [ -n \"${'$'}lines\" ]; then echo \"${'$'}lines\"; else echo 'The log holds no line from Magisk or su.'; fi"
 
     private const val CC_REFUSED_SCRIPT =
         "echo 'Not run: Android refuses `cmd phone cc` on a ROM built as \"user\", even to root, so carrier settings " +

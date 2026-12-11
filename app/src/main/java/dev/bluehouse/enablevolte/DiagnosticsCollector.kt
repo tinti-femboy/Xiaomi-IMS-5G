@@ -231,7 +231,10 @@ object DiagnosticsCollector {
     private fun accessLines(context: Context): List<String> = buildList {
         add("Saved mode: ${PrivilegeManager.selectedMode(context)?.name ?: "none chosen"}")
         add("Active mode: ${PrivilegeManager.activeMode.name}")
-        add("Root service ready: ${PrivilegeManager.isRootReady()}")
+        add(
+            "Root service ready: ${PrivilegeManager.isRootReady()}" +
+                (PrivilegeManager.rootRoute?.let { " (started through ${it.label})" } ?: ""),
+        )
         add("Last root start-up error: ${PrivilegeManager.lastRootFailure(context) ?: "none recorded by this build"}")
         add(shizukuLine())
         add("Re-apply Shizuku settings after a restart: ${ShizukuBootReapply.isEnabled(context)}")

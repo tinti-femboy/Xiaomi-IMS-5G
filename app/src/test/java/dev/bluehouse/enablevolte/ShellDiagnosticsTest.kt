@@ -248,6 +248,30 @@ class ShellDiagnosticsTest {
         assertEquals("… 160 more lines not shown", shown.last())
     }
 
+    @Test
+    fun theMagiskLogProbeOnlyReadsTheLogAndSaysWhenItHoldsNothing() {
+        val script = ShellDiagnostics.MAGISK_LOG_SCRIPT
+        assertTrue("logcat -d" in script)
+        assertTrue("magisk" in script && "su: " in script)
+        assertTrue("tail -n 60" in script)
+        assertTrue("The log holds no line from Magisk or su." in script)
+        // `logcat -c` would clear the log and `-G` would resize its buffer: neither is a read.
+        listOf(" -c", " --clear", " -G", " -S", " --rotate").forEach { assertFalse("the log probe uses$it", it in script) }
+    }
+
+    @Test
+    fun theMagiskLogProbeIsInTheReportOnEveryBuildTypeAndKeepsItsLinesBounded() {
+        listOf(false, true).forEach { userBuild ->
+            val probe = ShellDiagnostics.probes(1, userBuild = userBuild).single { it.title.contains("Magisk's daemon") }
+            assertTrue(probe.title.contains("read only"))
+            assertEquals(ShellDiagnostics.MAGISK_LOG_SCRIPT, probe.script)
+            val shown = probe.shape((1..200).joinToString("\n") { "log line $it" })
+            assertEquals(61, shown.size)
+            assertEquals("log line 1", shown.first())
+            assertTrue(shown.last().contains("more lines not shown"))
+        }
+    }
+
     /** The scripts are written for Android's shell, but a syntax slip shows up in any shell: check with the ones this machine has. */
     @Test
     fun everyProbeScriptIsValidShell() {

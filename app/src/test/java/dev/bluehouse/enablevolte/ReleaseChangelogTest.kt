@@ -61,22 +61,5 @@ class ReleaseChangelogTest {
         assertTrue(changelog.orEmptyItems().any { it.title == "Small bug fixes" })
     }
 
-    @Test
-    fun githubMarkdownBulletsBecomeCards() {
-        val changelog =
-            ReleaseChangelogCatalog.fromReleaseNotes(
-                "1.1.0",
-                """
-                ## Pixel IMS 5G 1.1.0
-                - **New monitor:** Adds a live modem timeline.
-                - **Crash fix:** Corrects Pixel 6 band selection.
-                """.trimIndent(),
-            )
-
-        assertEquals(2, changelog?.items?.size)
-        assertEquals("New monitor", changelog?.items?.first()?.title)
-        assertEquals(ChangelogTone.FIX, changelog?.items?.last()?.tone)
-    }
-
     private fun InstalledChangelog?.orEmptyItems(): List<ChangelogItem> = this?.items.orEmpty()
 }

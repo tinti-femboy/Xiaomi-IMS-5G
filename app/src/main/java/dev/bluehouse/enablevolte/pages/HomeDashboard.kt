@@ -288,7 +288,7 @@ internal fun HomeDashboard(
             ListRow(
                 "Root & 5G guide",
                 subtitle = "Firmware, rooting, Play Integrity and 5G setup",
-                onClick = { dev.bluehouse.enablevolte.UpdateManager.open(context, GUIDE_URL) },
+                onClick = { dev.bluehouse.enablevolte.AppLinks.open(context, GUIDE_URL) },
                 leading = { IconTile(AppIcons.Terminal, IosColors.indigo) },
             ) { Chevron() }
             IconRowDivider()

@@ -218,7 +218,7 @@ class CarrierModer(
     suspend fun restoreAllManagedSettingsAndReboot() {
         subscriptions.forEach { SubscriptionModer(context, it.subscriptionId).restoreGoogleDefaults() }
         context.getSharedPreferences("pixel_ims_5g_network_modes", Context.MODE_PRIVATE).edit().clear().commit()
-        context.getSharedPreferences("github_updater", Context.MODE_PRIVATE).edit().clear().apply()
+        WhatsNewStore.forget(context)
         val power = IPowerManager.Stub.asInterface(
             PrivilegeManager.wrapService(
                 Context.POWER_SERVICE,
