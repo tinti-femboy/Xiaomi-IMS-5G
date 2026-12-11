@@ -285,6 +285,15 @@ private fun StandaloneFixContent(
                 enabled = !busy && !ui.loading && ui.trialPending == null,
             )
         }
+        if (ui.canRestartModem) {
+            Spacer(Modifier.size(6.dp))
+            TonalPillButton(
+                if (ui.busy == FiveGFixAction.RESTART_MODEM) "Restarting the modem…" else "Restart modem",
+                { onRequest(FiveGFixAction.RESTART_MODEM) },
+                Modifier.fillMaxWidth(),
+                enabled = !busy && !ui.loading && ui.trialPending == null,
+            )
+        }
     }
 
     if (ui.busy == FiveGFixAction.SA_TRIAL && ui.trialStatus != null) {
@@ -447,6 +456,7 @@ private fun confirmTitle(action: FiveGFixAction) = when (action) {
     FiveGFixAction.REATTACH -> "Re-attach to the network?"
     FiveGFixAction.SA_TRIAL -> "Test standalone 5G?"
     FiveGFixAction.SA_RESTORE -> "Put your network setting back?"
+    FiveGFixAction.RESTART_MODEM -> "Restart the modem?"
 }
 
 private fun confirmButton(action: FiveGFixAction) = when (action) {
@@ -455,6 +465,7 @@ private fun confirmButton(action: FiveGFixAction) = when (action) {
     FiveGFixAction.REATTACH -> "Re-attach"
     FiveGFixAction.SA_TRIAL -> "Start the test"
     FiveGFixAction.SA_RESTORE -> "Restore"
+    FiveGFixAction.RESTART_MODEM -> "Restart"
     FiveGFixAction.REMOVE_CARRIER_PATCH, FiveGFixAction.REMOVE_CAPABILITY_PATCH -> "Remove"
     else -> "Install"
 }
@@ -500,5 +511,9 @@ private fun confirmText(action: FiveGFixAction, ui: FiveGFixUiState): String {
                 "your SIM, Preferred network type, then the 5G/4G/3G/2G (automatic) entry."
         FiveGFixAction.SA_RESTORE ->
             "Writes back the network-type setting this SIM had before the standalone test, and reads it back to confirm."
+        FiveGFixAction.RESTART_MODEM ->
+            "Restarts the phone's modem through Android's own telephony service, the same call as `cmd phone restart-modem`. " +
+                "The modem starts again and picks its carrier profile for the SIM from scratch. Calls and mobile data are down " +
+                "for about half a minute, and an emergency call cannot be made in that time. Nothing is written to the modem."
     }
 }

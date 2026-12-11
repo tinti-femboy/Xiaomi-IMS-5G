@@ -23,6 +23,7 @@ object ShellDiagnostics {
     private const val PROPERTY_LINES = 120
     private const val SETTINGS_LINES = 40
     private const val SERVICE_LINES = 100
+    private const val QTI_LINES = 140
 
     /** Settings worth showing from `cc get-value` and `dumpsys carrier_config`. */
     val INTERESTING_KEY = Regex(
@@ -91,7 +92,14 @@ object ShellDiagnostics {
                     "dumpsys phone",
                 ) { phoneDumpLines(it) },
             )
-            add(Probe("Shizuku shell: modem carrier profiles (read only)", MODEM_PROFILE_SCRIPT) { head(it, PROFILE_LINES) })
+            add(Probe("Shizuku shell: modem carrier profiles (read only)", MODEM_PROFILE_SCRIPT, 25_000L) { head(it, PROFILE_LINES) })
+            add(
+                Probe(
+                    "Shizuku shell: Qualcomm telephony calls about 5G modes (method names only, read only)",
+                    QTI_METHODS_SCRIPT,
+                    45_000L,
+                ) { head(it, QTI_LINES) },
+            )
             add(Probe("Shizuku shell: system properties about 5G, standalone and modem profiles", PROPERTY_GREP_SCRIPT) { head(it, PROPERTY_LINES) })
             add(Probe("Shizuku shell: network-mode settings", SETTINGS_GREP_SCRIPT) { head(it, SETTINGS_LINES) })
             add(Probe("Shizuku shell: telephony services and apps from Qualcomm and Xiaomi", SERVICES_SCRIPT) { head(it, SERVICE_LINES) })
@@ -116,20 +124,68 @@ object ShellDiagnostics {
         "echo 'Not run: Android refuses `cmd phone cc` on a ROM built as \"user\", even to root, so carrier settings " +
             "cannot be read or written through it on this phone.'"
 
-    /** The modem's carrier-profile (MBN) list the ROM keeps, cut down to the entries that could belong to Telekom Germany. */
-    private val MODEM_PROFILE_SCRIPT =
+    /**
+     * The modem's carrier-profile (MBN) list the ROM keeps, cut down to the entries that could belong to Telekom
+     * Germany. It looks in the usual places for the firmware image, and in the mount namespace of process 1 when this
+     * shell's own does not have it (Xiaomi mounts it under /readonly, which a shell started by Magisk may not see).
+     * Only reads.
+     */
+    internal val MODEM_PROFILE_SCRIPT =
         """
-        f=/readonly/firmware/image/modem_pr/mcfg/configs/mcfg_sw/oem_sw.txt
-        if [ -r "${'$'}f" ]; then
-          echo "oem_sw.txt: ${'$'}(wc -l < "${'$'}f") lines"
-          head -n 6 "${'$'}f"
-          echo "-- entries naming Telekom, DT or Germany --"
-          grep -iE 'telekom|(^|[/_ -])dt([/_ .-]|${'$'})|germany|deutsch|(^|[/_ ])de([/_ .-]|${'$'})' "${'$'}f" | head -n 60
-        else
-          echo "oem_sw.txt is not readable here"
+        rd() { if [ -n "${'$'}via" ]; then nsenter -t 1 -m -- "${'$'}@"; else "${'$'}@"; fi; }
+        ROOTS="/readonly/firmware/image /vendor/firmware_mnt/image /firmware/image /vendor/firmware/image"
+        found=""; via=""
+        for r in ${'$'}ROOTS; do
+          if [ -r "${'$'}r/modem_pr/mcfg/configs/mcfg_sw/oem_sw.txt" ]; then found="${'$'}r"; break; fi
+        done
+        if [ -z "${'$'}found" ]; then
+          for r in ${'$'}ROOTS; do
+            if nsenter -t 1 -m -- test -r "${'$'}r/modem_pr/mcfg/configs/mcfg_sw/oem_sw.txt" 2>/dev/null; then found="${'$'}r"; via=1; break; fi
+          done
         fi
-        d=/readonly/firmware/image/modem_pr/mcfg/configs/mcfg_sw/generic
-        [ -d "${'$'}d" ] && { echo "-- ${'$'}d --"; ls "${'$'}d" 2>&1 | head -n 40; }
+        if [ -z "${'$'}found" ]; then
+          echo "oem_sw.txt is not readable here, in this shell's mounts or in init's"
+          echo "namespace ids (mnt): this shell ${'$'}(readlink /proc/self/ns/mnt 2>&1), process 1 ${'$'}(readlink /proc/1/ns/mnt 2>&1)"
+          for r in /readonly /readonly/firmware /readonly/firmware/image /vendor/firmware_mnt /firmware; do ls -ldZ "${'$'}r" 2>&1; done
+          grep -E 'modem|firmware|readonly' /proc/mounts 2>&1 | head -n 8
+        else
+          f="${'$'}found/modem_pr/mcfg/configs/mcfg_sw/oem_sw.txt"
+          echo "profile root: ${'$'}found"
+          if [ -n "${'$'}via" ]; then echo "(read through nsenter from the view of process 1, not this shell's)"; fi
+          echo "oem_sw.txt: ${'$'}(rd cat "${'$'}f" | wc -l) lines"
+          rd cat "${'$'}f" | head -n 6
+          echo "-- entries naming Telekom, DT or Germany --"
+          rd cat "${'$'}f" | grep -iE 'telekom|(^|[/_ -])dt([/_ .-]|${'$'})|germany|deutsch|(^|[/_ ])de([/_ .-]|${'$'})' | head -n 60
+          d="${'$'}found/modem_pr/mcfg/configs/mcfg_sw"
+          echo "-- ${'$'}d/generic --"
+          rd ls "${'$'}d/generic" 2>&1 | head -n 40
+          echo "-- profile files whose path names Telekom, DT or Germany (size, path) --"
+          rd find "${'$'}d" -maxdepth 8 -iname '*.mbn' 2>/dev/null | grep -iE 'telekom|/dt/|_dt_|-dt-|germany|deutsch' | head -n 30 | while read -r m; do echo "${'$'}(rd ls -l "${'$'}m" 2>&1 | awk '{print ${'$'}5}') ${'$'}m"; done
+        fi
+        """.trimIndent()
+
+    /**
+     * Method names about 5G modes in the Qualcomm telephony packages and frameworks, read from their dex files with
+     * grep. It shows whether the vendor stack has a call for choosing standalone or non-standalone 5G, which is what
+     * a later version could use. Only reads.
+     */
+    internal val QTI_METHODS_SCRIPT =
+        """
+        files=""
+        for p in com.qti.phone org.codeaurora.ims vendor.qti.imsrcs com.qualcomm.qcrilmsgtunnel; do
+          a="${'$'}(cmd package path "${'$'}p" 2>/dev/null | head -n 1 | sed 's/^package://')"
+          [ -n "${'$'}a" ] && files="${'$'}files ${'$'}a"
+        done
+        for d in /system_ext/framework /system/framework /vendor/framework /product/framework; do
+          for j in ${'$'}(ls "${'$'}d" 2>/dev/null | grep -iE 'qti|qualcomm|codeaurora'); do files="${'$'}files ${'$'}d/${'$'}j"; done
+        done
+        if ! command -v unzip >/dev/null 2>&1; then echo "unzip is not available in this shell, so the packages cannot be read"; exit 0; fi
+        n=0
+        for f in ${'$'}files; do
+          n=${'$'}((n+1)); [ "${'$'}n" -gt 12 ] && break
+          echo "-- ${'$'}f --"
+          unzip -p "${'$'}f" 'classes*.dex' 2>/dev/null | grep -a -o -E 'set[A-Za-z0-9_]*(Nr|5g|5G|Nsa|NSA|Endc|EnDc)[A-Za-z0-9_]*|query[A-Za-z0-9_]*(Nr|5g|5G|Endc)[A-Za-z0-9_]*|[A-Za-z0-9_]*NrConfig[A-Za-z0-9_]*' | sort -u | head -n 30
+        done
         """.trimIndent()
 
     private const val PROPERTY_GREP_SCRIPT =

@@ -22,10 +22,12 @@ data class CarrierProfile(
 object CarrierProfiles {
     /**
      * Telekom Deutschland. 26201 is the main code; 26206 is the same company's second code and
-     * is rarely seen on consumer SIMs. Telekom's own pages (read on 2026-12-10) sell its standalone
-     * 5G, "5G+", as the free 5G+ Ultra option: a current MagentaMobil tariff, a phone on Telekom's
-     * supported list and an app that uses it. That gate is on Telekom's side, so a phone with every
-     * local setting open can still stay on 4G or 5G NSA. The pages say nothing on plain SA for all.
+     * is rarely seen on consumer SIMs. "5G+" is Telekom's name for its standalone 5G. Its price list
+     * and press pages (read on 2026-12-10 and 2026-12-11) tie access to a booked option (5G+ Ultra, in
+     * 2025 still 5G+ Gaming), a phone on Telekom's supported list and an app that uses it. Those gates
+     * are on Telekom's side, so a phone with every local setting open can still stay on 4G or 5G NSA.
+     * Nothing read says whether an unlisted phone can register on SA at all; a refusal reason from the
+     * network, which the standalone test records, is what would tell.
      */
     val TELEKOM_DE = CarrierProfile(
         id = "telekom-de",
@@ -33,10 +35,10 @@ object CarrierProfiles {
         country = "DE",
         plmns = setOf("26201", "26206"),
         consumerSa = true,
-        networkNote = "Telekom offers standalone 5G (its \"5G+\") as the 5G+ Ultra option. Its pages ask for a current " +
-            "MagentaMobil tariff, a phone on its supported-device list and an app that uses it. This app opens every " +
-            "setting on the phone, but it cannot book the option, add a phone to Telekom's list or change the modem's " +
-            "carrier profile.",
+        networkNote = "Telekom runs its standalone 5G under the name 5G+. Its price list and press pages tie access to a " +
+            "booked option (5G+ Ultra; in 2025 it was 5G+ Gaming), a phone on its supported-device list and an app that " +
+            "uses it. Those gates are on Telekom's side. This app opens every setting on the phone, but it cannot book " +
+            "the option, add a phone to Telekom's list or change the modem's carrier profile.",
     )
 
     private val all = listOf(TELEKOM_DE)

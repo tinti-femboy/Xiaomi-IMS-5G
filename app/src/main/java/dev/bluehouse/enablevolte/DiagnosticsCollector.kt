@@ -111,12 +111,30 @@ object DiagnosticsCollector {
         }
         // One command after the other: side by side, the commands came back with each other's output on a Xiaomi 12.
         withContext(Dispatchers.IO) {
-            ShellDiagnostics.probes(slot).map { probe -> ShellDiagnostics.run(ShizukuShell.runner, probe) } +
+            listOf(magiskSection()) +
+                ShellDiagnostics.probes(slot).map { probe -> ShellDiagnostics.run(ShizukuShell.runner, probe) } +
                 DiagnosticsReport.section("Shizuku shell: radio and ROM properties it can read, vendor ones included") {
                     propertyLines(ShizukuShell.runner, "the Shizuku user")
                 }
         }
     }
+
+    /**
+     * What Magisk has recorded for this app, read through the Shizuku shell when that runs as root. It says whether the
+     * prompt ever wrote an answer, which is the usual reason a phone shows no prompt and no entry in the Superuser list.
+     */
+    private fun magiskSection(): DiagnosticsSection =
+        DiagnosticsReport.section("Magisk's own view of this app (read through the Shizuku shell)") {
+            val uid = ShizukuShell.serverUid()
+            if (uid != 0) {
+                listOf(
+                    "Not read: the Shizuku server does not run as root (its user id is ${uid ?: "unknown"}), " +
+                        "so it cannot open Magisk's database.",
+                )
+            } else {
+                MagiskGrant.status(ShizukuShell.runner, android.os.Process.myUid())
+            }
+        }
 
     private class Collected(
         val access: DiagnosticsSection,
@@ -172,6 +190,10 @@ object DiagnosticsCollector {
                 DiagnosticsReport.section("SIM cards") { simLines(subscriptions, subscriptionId) },
                 radioSection,
                 standaloneSection,
+                DiagnosticsReport.section("Last standalone 5G test (kept from when it ran, with what the phone and the network said)") {
+                    PreferencesSaTrialLog(context).last()?.reportLines(System.currentTimeMillis())
+                        ?: listOf("No standalone test has been run on this phone yet. Home, then Test standalone 5G.")
+                },
                 policySection,
                 configSection,
             ),
@@ -319,9 +341,17 @@ object DiagnosticsCollector {
         addAll(DiagnosticsReport.wrap("Service state (raw): ", radio.serviceStateSummary, RAW_STATE_WIDTH))
     }
 
+    /**
+     * Android answers the "test" reason (4) with an error until something has set it, which is normal and says nothing
+     * about 5G, so it is not called unreadable. Any other reason that gives no value really could not be read.
+     */
+    internal fun unsetMaskText(reason: Int): String = if (reason == TEST_REASON) "not set (normal until a test sets it)" else "unreadable"
+
+    private const val TEST_REASON = 4
+
     private fun policyLines(report: SubscriptionModer.RootForceReport): List<String> = buildList {
         report.gates.forEach { gate ->
-            val mask = gate.mask?.let { "0x" + it.toString(16) } ?: "unreadable"
+            val mask = gate.mask?.let { "0x" + it.toString(16) } ?: unsetMaskText(gate.reason)
             add("${gate.label} (reason ${gate.reason}): mask $mask, 4G ${gate.lteAllowed}, 5G ${gate.nrAllowed}")
         }
         add("Carrier settings list NSA ${report.carrierNsa}, SA ${report.carrierSa}")

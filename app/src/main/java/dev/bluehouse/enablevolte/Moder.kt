@@ -723,6 +723,57 @@ class SubscriptionModer(
 
     fun hasCellularService(): Boolean = cellularServiceOrNull() == true
 
+    /** One look at how the packet-data registration stands, for the standalone test. A null field means it was not read. */
+    data class RegistrationGlance(
+        val inService: Boolean?,
+        /** A [TelephonyManager] network type such as NETWORK_TYPE_NR or NETWORK_TYPE_LTE. */
+        val technology: Int?,
+        /** A [NetworkRegistrationInfo] REGISTRATION_STATE value. */
+        val registrationState: Int?,
+        /** The 3GPP reason of the network's last refusal, 0 when there is none. */
+        val rejectCause: Int?,
+        val nrCells: Int?,
+        val nrRegistered: Boolean?,
+    )
+
+    /**
+     * The service state, the packet-data registration (with the network's refusal reason, where Android reports one)
+     * and how many 5G cells the modem lists. Only counts are kept: nothing that places the phone leaves this function.
+     * Null when Android answered nothing at all.
+     */
+    fun registrationGlance(): RegistrationGlance? {
+        val phone = this.loadCachedInterface { telephony }
+        val state = try {
+            phone.getServiceStateForSlot(simSlotIndex, false, false, "com.android.shell", null)
+        } catch (_: Exception) {
+            null
+        } ?: publicServiceState() ?: return null
+        val registration = runCatching {
+            state.getNetworkRegistrationInfo(NetworkRegistrationInfo.DOMAIN_PS, AccessNetworkConstants.TRANSPORT_TYPE_WWAN)
+        }.getOrNull()
+        val cells = try {
+            phone.getAllCellInfo("com.android.shell", null)
+        } catch (_: Exception) {
+            null
+        }
+        val nr = cells?.filterIsInstance<CellInfoNr>()
+        return RegistrationGlance(
+            inService = state.state == ServiceState.STATE_IN_SERVICE,
+            technology = registration?.accessNetworkTechnology,
+            registrationState = registration?.registrationState,
+            rejectCause = if (Build.VERSION.SDK_INT >= 35) registration?.rejectCause else null,
+            nrCells = nr?.size,
+            nrRegistered = nr?.any { it.isRegistered },
+        )
+    }
+
+    /**
+     * Restarts the modem through the telephony service, which is what `cmd phone restart-modem` does on a ROM that
+     * lets it. The modem picks its carrier profile for the SIM again when it starts. Calls and data are down for a
+     * short while. False when the phone refuses; a SecurityException says what was missing.
+     */
+    fun restartModem(): Boolean = this.loadCachedInterface { telephony }.rebootModem(simSlotIndex)
+
     suspend fun undoLastChange(restoreBands: Boolean = true): Boolean {
         val prefs = context.getSharedPreferences(NETWORK_PREFS, Context.MODE_PRIVATE)
         if (!prefs.contains(LAST_ACTION_PREFIX + subscriptionId)) return false

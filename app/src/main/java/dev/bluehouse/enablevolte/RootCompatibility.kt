@@ -4,6 +4,15 @@ package dev.bluehouse.enablevolte
 internal fun rootShellCommand(): Array<String> = arrayOf("/system/bin/sh", "-c", "exec su")
 
 /**
+ * What to tell the person when `su` gave this app no root shell. Magisk answers a first request with a prompt; when the
+ * prompt cannot appear nothing is ever recorded for the app, and `su` simply waits until the shell start gives up.
+ */
+internal fun rootShellFailureText(detail: String?): String =
+    "Root could not start: su gave this app no root shell. With Magisk that usually means its prompt could not appear " +
+        "or this app was never put on its allow list (on HyperOS, allow \"Display pop-up windows while running in the " +
+        "background\" for the Magisk app). " + (detail ?: "su did not return UID 0")
+
+/**
  * Coalesces callers while a single root request is in flight. Root managers expose one
  * process-wide `su` prompt, so starting another root service request only creates races and can
  * leave libsu's pending state stuck when the first startup has not completed yet.

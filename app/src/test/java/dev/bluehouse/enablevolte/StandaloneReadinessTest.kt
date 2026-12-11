@@ -122,6 +122,8 @@ class StandaloneReadinessTest {
         assertTrue(result.summary.contains("coverage, the modem's carrier profile or the network's own device rules"))
         assertTrue(result.nextSteps.any { it.contains("SA only") })
         assertTrue(result.nextSteps.any { it.contains("airplane mode") })
+        assertTrue(result.nextSteps.any { it.contains("Test standalone 5G") && it.contains("refusal reason") })
+        assertTrue(result.nextSteps.any { it.startsWith("Restart modem") && it.contains("writes nothing to the modem") })
     }
 
     @Test

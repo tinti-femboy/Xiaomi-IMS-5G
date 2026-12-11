@@ -45,6 +45,9 @@ enum class FiveGFixAction {
 
     /** Puts back the network-type setting of a standalone test that did not finish. */
     SA_RESTORE,
+
+    /** Restarts the modem, which then picks its carrier profile for the SIM again. Calls and data stop for a short while. */
+    RESTART_MODEM,
 }
 
 data class FiveGFixUiState(
@@ -63,6 +66,8 @@ data class FiveGFixUiState(
     val checkingStandalone: Boolean = false,
     /** The standalone test can run: Shizuku offers a shell to read and write the network types with. */
     val canTrial: Boolean = false,
+    /** The modem can be restarted from here: through the root service or Shizuku, on a phone that is not a Tensor Pixel. */
+    val canRestartModem: Boolean = false,
     /** A standalone test that left the network types changed, until its setting is back. */
     val trialPending: SaTrialPending? = null,
     /** What the running standalone test is doing, one line. */
@@ -87,6 +92,7 @@ class FiveGFixViewModel(
 ) : AndroidViewModel(application) {
     private val moder = SubscriptionModer(application, subId)
     private val trialStore: SaTrialStore = PreferencesSaTrialStore(application)
+    private val trialLog: SaTrialLog = PreferencesSaTrialLog(application)
     private val device = DeviceProfiles.current
     private val _state = MutableStateFlow(FiveGFixUiState(plmn = plmn, device = device))
     val state: StateFlow<FiveGFixUiState> = _state.asStateFlow()
@@ -124,6 +130,7 @@ class FiveGFixViewModel(
             rootMode = root,
             canReattach = canReattach,
             canTrial = shell && !device.hasTensorModemTools,
+            canRestartModem = (root || shell) && !device.hasTensorModemTools,
             trialPending = pending,
             capability = capability,
             carrier = carrier,
@@ -284,6 +291,7 @@ class FiveGFixViewModel(
             FiveGFixAction.REATTACH -> lines += reattach()
             FiveGFixAction.SA_TRIAL -> lines += standaloneTrial()
             FiveGFixAction.SA_RESTORE -> lines += restoreStandaloneTrial()
+            FiveGFixAction.RESTART_MODEM -> lines += restartModem()
         }
         if (_state.value.rebootNeeded && action != FiveGFixAction.REBOOT) {
             lines += "Reboot to finish: the modem reads these files only when it starts."
@@ -291,9 +299,27 @@ class FiveGFixViewModel(
         return lines
     }
 
+    /**
+     * What the phone says about its registration right now. The privileged read comes first because it also carries the
+     * network's refusal reason and the 5G cells the modem lists; the public read an ordinary app is given fills in
+     * whatever it left out, and is all there is where the privileged read answers nothing.
+     */
+    private fun observeRegistration(): SaObservation {
+        val ordinary = observeOrdinaryRegistration()
+        val glance = runCatching { moder.registrationGlance() }.getOrNull() ?: return ordinary
+        return SaObservation(
+            inService = glance.inService ?: ordinary.inService,
+            dataRat = glance.technology?.let { ratName(it) } ?: ordinary.dataRat,
+            registration = RegistrationStates.name(glance.registrationState),
+            rejectCause = glance.rejectCause?.takeIf { it > 0 },
+            nrCells = glance.nrCells,
+            nrRegistered = glance.nrRegistered,
+        )
+    }
+
     /** The registration Android reports for this SIM right now, from the public API an ordinary app may read. */
     @SuppressLint("MissingPermission")
-    private fun observeRegistration(): SaObservation {
+    private fun observeOrdinaryRegistration(): SaObservation {
         val telephony = getApplication<Application>().getSystemService(TelephonyManager::class.java)
             ?.createForSubscriptionId(subId) ?: return SaObservation(null, null)
         val state = runCatching { telephony.serviceState }.getOrNull() ?: return SaObservation(null, null)
@@ -328,10 +354,12 @@ class FiveGFixViewModel(
         val canSee = getApplication<Application>().checkSelfPermission(Manifest.permission.READ_PHONE_STATE) ==
             PackageManager.PERMISSION_GRANTED
         if (!canSee) {
-            return listOf(
+            val lines = listOf(
                 "Not run: the test needs the Phone permission to see what the phone is registered on. " +
                     "Allow it (Settings, Apps, this app, Permissions) and start the test again. Nothing was changed.",
             )
+            remember(SaTrialVerdict.NOT_RUN, null, lines)
+            return lines
         }
         val slot = moder.simSlotIndex
         val startedAt = System.currentTimeMillis()
@@ -341,11 +369,30 @@ class FiveGFixViewModel(
             observe = ::observeRegistration,
             radioLog = { radioLogSince(startedAt) },
             progress = { text -> _state.value = _state.value.copy(trialStatus = text) },
+            carrierNote = CarrierProfiles.forPlmn(plmn)?.networkNote,
         )
         // Not cancellable: leaving this screen in the middle must never leave the phone set to 5G only.
         val result = withContext(NonCancellable + Dispatchers.IO) { trial.run(subId, slot) }
         _state.value = _state.value.copy(trialStatus = null, trialPending = trialStore.read())
+        // A test that did not start touched nothing: say so, unless a finished-first earlier test left the setting unconfirmed.
+        val restored = if (result.verdict == SaTrialVerdict.NOT_RUN && result.restored) null else result.restored
+        remember(result.verdict, restored, result.lines)
         return result.lines
+    }
+
+    /** Keeps the last test for Copy diagnostics: the screen shows its lines only once. */
+    private fun remember(verdict: SaTrialVerdict, restored: Boolean?, lines: List<String>) {
+        runCatching { trialLog.record(SaTrialLogEntry(System.currentTimeMillis(), verdict.name, restored, lines)) }
+    }
+
+    /** Restarts the modem through the telephony service; the answer is whether the phone accepted. */
+    private fun restartModem(): List<String> {
+        check(rootReady() || ShizukuShell.available()) { "Neither root nor Shizuku is available to restart the modem with" }
+        if (!moder.restartModem()) return listOf("Stopped: the phone did not accept the restart.")
+        return listOf(
+            "The modem is restarting. Calls and mobile data are down for about half a minute.",
+            "As it starts it picks its carrier profile for the SIM again. When the signal is back, tap Check SA now.",
+        )
     }
 
     private suspend fun restoreStandaloneTrial(): List<String> {

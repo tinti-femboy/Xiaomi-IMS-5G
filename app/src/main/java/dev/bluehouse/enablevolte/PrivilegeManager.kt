@@ -265,8 +265,7 @@ object PrivilegeManager {
                     Log.w(TAG, "Root shell startup failed", opened.exceptionOrNull())
                     finishRootConnection(
                         ready = false,
-                        error = "Root shell could not start. Enable Superuser for Pixel IMS 5G in your root " +
-                            "manager and retry. " + (opened.exceptionOrNull()?.message ?: "su did not return UID 0"),
+                        error = rootShellFailureText(opened.exceptionOrNull()?.message),
                         detail = opened.exceptionOrNull()?.let { DiagnosticsReport.brief(it, frames = 0) }
                             ?: "a shell started but su did not return UID 0",
                     )

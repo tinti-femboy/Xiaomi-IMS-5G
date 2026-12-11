@@ -1,6 +1,7 @@
 package dev.bluehouse.enablevolte
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -41,5 +42,8 @@ class CarrierProfilesTest {
         assertTrue(note.contains("5G+ Ultra"))
         assertTrue(note.contains("supported-device list"))
         assertTrue(note.contains("cannot book the option"))
+        assertTrue("5G+ is the name of the network, 5G+ Ultra the option", note.contains("under the name 5G+"))
+        assertTrue("the earlier name of the option is kept for anyone who finds it on a page", note.contains("5G+ Gaming"))
+        assertFalse("nothing here says the option is free: that was not checked", note.contains("free"))
     }
 }

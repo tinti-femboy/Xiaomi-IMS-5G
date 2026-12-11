@@ -77,6 +77,7 @@ class SaTrialTest {
         log: List<String> = emptyList(),
         sleeps: MutableList<Long> = mutableListOf(),
         progress: MutableList<String> = mutableListOf(),
+        carrierNote: String? = null,
     ): SaTrial {
         var next = 0
         return SaTrial(
@@ -87,6 +88,7 @@ class SaTrialTest {
             sleep = { sleeps += it },
             now = { 1_000L },
             progress = { progress += it },
+            carrierNote = carrierNote,
         )
     }
 
@@ -405,5 +407,111 @@ class SaTrialTest {
         assertTrue(inService5g.onNr())
         assertFalse(onLte.onNr())
         assertFalse(SaObservation(false, "NR").onNr())
+    }
+
+    // --- what the readings add: registration state, the network's refusal, 5G cells ------------------------------
+
+    private val refused = SaObservation(
+        inService = false,
+        dataRat = null,
+        registration = "denied",
+        rejectCause = 7,
+        nrCells = 2,
+        nrRegistered = false,
+    )
+
+    @Test
+    fun aRefusalFromTheNetworkIsNamedAndIsNotBlamedOnTheModem() {
+        val phone = FakePhone(original, slot)
+        val result = trial(phone, MemoryStore(), listOf(refused), carrierNote = "Telekom ties SA to a booked option.")
+            .run(2, slot, durationSeconds = 6)
+
+        assertEquals(SaTrialVerdict.NO_SA, result.verdict)
+        assertTrue(result.restored)
+        assertEquals(original, phone.mask)
+        assertTrue(result.lines.any { "Reasons the network gave for refusing: #7 services not allowed for this SIM" in it })
+        assertTrue(result.lines.any { it.startsWith("The network answered the phone's registration with a refusal: #7") })
+        assertTrue(result.lines.any { "no setting on the phone can overrule it" in it })
+        assertTrue("the operator's own note follows", result.lines.any { it == "Telekom ties SA to a booked option." })
+        assertFalse("a refusal means the modem did try", result.lines.any { "probably never tried" in it })
+    }
+
+    @Test
+    fun theOperatorNoteIsLeftOutWhenThereIsNone() {
+        val result = trial(FakePhone(original, slot), MemoryStore(), listOf(refused)).run(2, slot, durationSeconds = 4)
+        assertFalse(result.lines.any { "Telekom" in it })
+        assertTrue(result.lines.any { "no setting on the phone can overrule it" in it })
+    }
+
+    @Test
+    fun noFiveGCellsAtAllIsReportedAsNoCoverageOrNoScanning() {
+        val noCells = SaObservation(false, null, registration = "searching", nrCells = 0, nrRegistered = false)
+        val result = trial(FakePhone(original, slot), MemoryStore(), listOf(noCells)).run(2, slot, durationSeconds = 6)
+
+        assertEquals(SaTrialVerdict.NO_SA, result.verdict)
+        assertTrue(result.lines.any { "5G cells the modem listed: none, at any of 3 readings" in it })
+        assertTrue(result.lines.any { "listed no 5G cells at any reading" in it })
+        assertTrue(result.lines.any { "Packet-data registration the phone reported: searching ×3" in it })
+        assertFalse(result.lines.any { "probably never tried" in it })
+    }
+
+    @Test
+    fun fiveGCellsWithoutARegistrationOrARefusalAreNotBlamedOnAnything() {
+        val seen = SaObservation(false, null, registration = "searching", nrCells = 3, nrRegistered = false)
+        val result = trial(FakePhone(original, slot), MemoryStore(), listOf(seen)).run(2, slot, durationSeconds = 4)
+
+        assertTrue(result.lines.any { "up to 3" in it })
+        assertTrue(result.lines.any { "never registered on one, and Android reported no refusal" in it })
+        assertFalse(result.lines.any { "probably never tried" in it })
+        assertFalse(result.lines.any { "refusal: #" in it })
+    }
+
+    @Test
+    fun theReadingsAreListedEveryTenSecondsAndRadioLogLinesStillFollow() {
+        val log = listOf("12-11 09:01:03.000 1 1 D QCRIL: 5GMM registration rejected, cause #11 PLMN not allowed")
+        val result = trial(FakePhone(original, slot), MemoryStore(), listOf(refused), log = log).run(2, slot, durationSeconds = 20)
+
+        val timeline = result.lines.single { it.startsWith("Readings: ") }
+        assertTrue("2 s no service (denied, refused: #7 services not allowed for this SIM, 2 5G cells listed)" in timeline)
+        assertTrue("10 s no service" in timeline)
+        assertTrue("20 s no service" in timeline)
+        assertFalse("not every two seconds", "4 s no service" in timeline)
+        assertTrue(result.lines.any { it.startsWith("What the radio log says about 5G registration") })
+        assertTrue(result.lines.any { "cause #11" in it })
+    }
+
+    @Test
+    fun aSessionThatWorkedStaysShortAndCarriesNoRefusalText() {
+        val registered = SaObservation(true, "NR", registration = "registered (home)", nrCells = 1, nrRegistered = true)
+        val result = trial(FakePhone(original, slot), MemoryStore(), listOf(registered, registered)).run(2, slot)
+        assertEquals(SaTrialVerdict.SA_WORKED, result.verdict)
+        assertFalse(result.lines.any { "refusal" in it })
+    }
+
+    @Test
+    fun theExtraFieldsChangeNothingForAPhoneThatOnlyAnswersInServiceOrNot() {
+        assertEquals("no service", SaObservation(false, null).describe())
+        assertFalse(SaObservation(false, null).describe().contains("("))
+        assertEquals("no answer", SaObservation(null, null).describe())
+        assertFalse(SaObservation(null, null).answered())
+    }
+
+    @Test
+    fun aReadingThatOnlyKnowsTheRegistrationStillCountsAsAnAnswer() {
+        val onlyState = SaObservation(null, null, registration = "searching")
+        assertTrue(onlyState.answered())
+        assertEquals("no service state (searching)", onlyState.describe())
+        assertFalse(onlyState.onNr())
+    }
+
+    @Test
+    fun theDescriptionNamesTheRefusalAndCountsCellsInTheSingular() {
+        val one = SaObservation(false, null, registration = "denied", rejectCause = 27, nrCells = 1)
+        assertEquals(
+            "no service (denied, refused: #27 N1 mode not allowed (standalone 5G not allowed for this SIM), 1 5G cell listed)",
+            one.describe(),
+        )
+        assertEquals("no service (no 5G cells listed)", SaObservation(false, null, nrCells = 0).describe())
+        assertEquals("a cause of 0 is no cause", "no service", SaObservation(false, null, rejectCause = 0).describe())
     }
 }

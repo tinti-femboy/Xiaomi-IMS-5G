@@ -270,6 +270,9 @@ fun PixelIMSApp(
     }
     var privilegeError by rememberSaveable { mutableStateOf<String?>(null) }
     var privilegeConnecting by rememberSaveable { mutableStateOf(false) }
+    var showGrantConfirm by rememberSaveable { mutableStateOf(false) }
+    var grantRunning by rememberSaveable { mutableStateOf(false) }
+    var grantNote by rememberSaveable { mutableStateOf<String?>(null) }
 
     // Observable, unlike PrivilegeManager.isRootReady(): the regional patch card
     // on the home screen appears only once root is detected and granted.
@@ -383,9 +386,29 @@ fun PixelIMSApp(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        if (privilegeConnecting) stringResource(R.string.connecting)
+                        if (privilegeConnecting) stringResource(R.string.root_waiting)
                         else privilegeError ?: stringResource(R.string.choose_access_mode_message),
                     )
+                    // Shizuku started from Magisk runs as root. Say so, and offer the one thing that makes Root mode work
+                    // without the prompt that cannot appear: the same database row the prompt would have written.
+                    val shizukuIsRoot = remember(privilegeError, privilegeConnecting) {
+                        ShizukuShell.available() && ShizukuShell.serverUid() == 0
+                    }
+                    if (shizukuIsRoot && !privilegeConnecting) {
+                        Text(
+                            stringResource(R.string.root_via_shizuku_note),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        OutlinedButton(
+                            enabled = !grantRunning,
+                            onClick = { showGrantConfirm = true },
+                        ) {
+                            Text(if (grantRunning) stringResource(R.string.connecting) else stringResource(R.string.grant_root_with_shizuku))
+                        }
+                    }
+                    grantNote?.let { note ->
+                        Text(note, style = MaterialTheme.typography.bodySmall)
+                    }
                     Text(
                         "Pixel IMS 5G ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                         style = MaterialTheme.typography.bodySmall,
@@ -395,7 +418,7 @@ fun PixelIMSApp(
             },
             confirmButton = {
                 Button(
-                    enabled = !privilegeConnecting,
+                    enabled = !privilegeConnecting && !grantRunning,
                     onClick = {
                         privilegeError = null
                         selectedPrivilegeMode = PrivilegeMode.ROOT.name
@@ -416,6 +439,38 @@ fun PixelIMSApp(
                         loadApplication()
                     },
                 ) { Text(stringResource(R.string.use_shizuku)) }
+            },
+        )
+    }
+    if (showGrantConfirm) {
+        AlertDialog(
+            onDismissRequest = { showGrantConfirm = false },
+            title = { Text(stringResource(R.string.grant_root_title)) },
+            text = { Text(stringResource(R.string.grant_root_message)) },
+            confirmButton = {
+                Button(onClick = {
+                    showGrantConfirm = false
+                    grantRunning = true
+                    grantNote = null
+                    scope.launch {
+                        val outcome = withContext(Dispatchers.IO) {
+                            runCatching { MagiskGrant.grant(ShizukuShell.runner, android.os.Process.myUid()) }
+                                .getOrElse { MagiskGrant.Outcome(false, listOf("The grant failed: ${it.message ?: it.javaClass.simpleName}")) }
+                        }
+                        grantRunning = false
+                        grantNote = outcome.lines.joinToString("\n")
+                        if (outcome.granted) {
+                            // The row is what the prompt would have written: try root again straight away.
+                            privilegeError = null
+                            selectedPrivilegeMode = PrivilegeMode.ROOT.name
+                            PrivilegeManager.activate(context, PrivilegeMode.ROOT)
+                            loadApplication()
+                        }
+                    }
+                }) { Text(stringResource(R.string.grant_root)) }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showGrantConfirm = false }) { Text(stringResource(R.string.grant_root_cancel)) }
             },
         )
     }

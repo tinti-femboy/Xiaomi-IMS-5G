@@ -8,16 +8,33 @@ data class SaObservation(
     val inService: Boolean?,
     /** The data technology Android reports, such as "NR" or "LTE"; null when it did not answer. */
     val dataRat: String?,
+    /** How the packet-data registration stands in words ("searching", "denied", …); null when it was not read. */
+    val registration: String? = null,
+    /** The 3GPP reason of the network's last refusal; null or 0 when there is none or it was not read. */
+    val rejectCause: Int? = null,
+    /** How many 5G cells the modem lists right now; null when the list could not be read. */
+    val nrCells: Int? = null,
+    /** Whether the phone is registered on one of those 5G cells; null when the list could not be read. */
+    val nrRegistered: Boolean? = null,
 ) {
     fun onNr(): Boolean = inService == true && dataRat == "NR"
 
     /** False when Android gave nothing at all, which says nothing about the radio either way. */
-    fun answered(): Boolean = inService != null || dataRat != null
+    fun answered(): Boolean = inService != null || dataRat != null || registration != null
 
-    fun describe(): String = when {
-        inService == null && dataRat == null -> "no answer"
-        inService == false -> "no service"
-        else -> "in service on ${dataRat ?: "an unknown technology"}"
+    fun describe(): String {
+        val base = when {
+            inService == null && dataRat == null && registration == null -> "no answer"
+            inService == false -> "no service"
+            inService == null && dataRat == null -> "no service state"
+            else -> "in service on ${dataRat ?: "an unknown technology"}"
+        }
+        val extras = buildList {
+            registration?.let { add(it) }
+            rejectCause?.takeIf { it > 0 }?.let { add("refused: ${RejectCauses.describe(it)}") }
+            nrCells?.let { add(if (it == 0) "no 5G cells listed" else "$it 5G cell${if (it == 1) "" else "s"} listed") }
+        }
+        return if (extras.isEmpty()) base else "$base (${extras.joinToString(", ")})"
     }
 }
 
@@ -105,6 +122,8 @@ class SaTrial(
     private val sleep: (Long) -> Unit = { Thread.sleep(it) },
     private val now: () -> Long = System::currentTimeMillis,
     private val progress: (String) -> Unit = {},
+    /** Said after a refusal by the network, for an operator this app has guidance for; null for any other. */
+    private val carrierNote: String? = null,
 ) {
     /** One read of the user mask through the shell: the mask (null when it is not a list of known types) and what was printed. */
     private fun readMask(slot: Int): Pair<Long?, String> {
@@ -239,13 +258,17 @@ class SaTrial(
         SaTrialVerdict.NO_SA -> buildList {
             val last = watched.samples.lastOrNull()?.describe() ?: "none"
             add("No standalone 5G: with only 5G allowed the phone did not register within $limit s (last reading: $last).")
+            addAll(SaTrialSummary.lines(watched.samples, (SAMPLE_EVERY_MS / MS_PER_SECOND).toInt()))
             val reasons = registrationLines(log)
-            if (reasons.isEmpty()) {
-                add(
+            val reading = SaTrialSummary.reading(watched.samples, carrierNote)
+            when {
+                reading != null -> addAll(reading)
+                reasons.isEmpty() -> add(
                     "The radio log shows no 5G registration attempt or rejection. The modem probably never tried: " +
                         "standalone 5G looks switched off in its carrier profile for this SIM.",
                 )
-            } else {
+            }
+            if (reasons.isNotEmpty()) {
                 add("What the radio log says about 5G registration (newest last):")
                 reasons.forEach { add("  $it") }
             }

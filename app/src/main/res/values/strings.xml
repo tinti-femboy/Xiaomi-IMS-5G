@@ -24,6 +24,13 @@
     <string name="use_root">Use root</string>
     <string name="use_shizuku">Use Shizuku</string>
     <string name="connecting">Connecting…</string>
+    <string name="root_waiting">Connecting. If you chose Root, your root manager has up to 30 seconds to answer.</string>
+    <string name="root_via_shizuku_note">Shizuku on this phone already runs as root, so everything that needs root also works in Shizuku mode. To use Root mode as well, this app has to be on Magisk\'s allow list.</string>
+    <string name="grant_root_with_shizuku">Grant root with Shizuku</string>
+    <string name="grant_root_title">Add this app to Magisk\'s allow list?</string>
+    <string name="grant_root_message">This does what tapping Allow in Magisk\'s prompt would do: it writes this app\'s entry into Magisk\'s database, using the root that Shizuku already has. The app then shows in Magisk\'s Superuser list, where you can remove it at any time. It works with Magisk only.</string>
+    <string name="grant_root">Grant root</string>
+    <string name="grant_root_cancel">Cancel</string>
     <string name="privileged_access">Privileged access</string>
     <string name="current_access_mode">Current mode</string>
     <string name="change_access_mode">Change root / Shizuku mode</string>

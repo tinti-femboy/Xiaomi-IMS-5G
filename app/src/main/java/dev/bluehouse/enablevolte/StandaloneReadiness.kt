@@ -317,6 +317,9 @@ object StandaloneReadinessRules {
             "Try where the operator's 5G coverage is strong; standalone can cover less area than 4G.",
             "In Bands, the SA only mode makes the modem try standalone alone. If it finds no service there, the limit is the " +
                 "modem's carrier profile or the network, not these settings. Switch back to Automatic afterwards.",
+            "On Home, tap Test standalone 5G (about a minute): it allows only 5G, watches the registration and keeps what the " +
+                "phone and the network said, including the network's refusal reason if there is one. Then Copy diagnostics.",
+            "Restart modem on Home makes the modem pick its carrier profile for the SIM again. It writes nothing to the modem.",
             "Save a field-test report if you want help reading the result.",
         )
     }

@@ -1,8 +1,11 @@
 package dev.bluehouse.enablevolte
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
+import java.io.File
 
 class ShellDiagnosticsTest {
     private fun probe(shape: (String) -> List<String>) = ShellDiagnostics.Probe("title", "true", shape = shape)
@@ -186,5 +189,82 @@ class ShellDiagnosticsTest {
             ),
             ShellDiagnostics.dumpLines(text),
         )
+    }
+
+    // --- the probes only read ---------------------------------------------------------------------------------
+
+    private val allScripts: List<Pair<String, String>>
+        get() = (ShellDiagnostics.probes(1, userBuild = false) + ShellDiagnostics.probes(1, userBuild = true))
+            .map { it.title to it.script }
+            .distinct()
+
+    /** The commands that would change a file, a setting or a process, as a shell would see them. */
+    private val writingCommand = Regex(
+        "(?i)(^|[;&|(\\s])(rm|mv|cp|dd|chmod|chown|chcon|mount|umount|kill|killall|reboot|setprop|resetprop|insmod|rmmod|" +
+            "tee|truncate|mkdir|touch|ln|sed\\s+-i)\\s",
+    )
+
+    /** A redirect to a file; `2>&1`, `>/dev/null` and `2>/dev/null` change nothing. */
+    private val redirectToFile = Regex("(?<![<>&0-9])[0-9]?>{1,2}\\s*(?!&|/dev/null)[^\\s&|;)]")
+
+    @Test
+    fun noProbeWritesAnythingOrRunsAChangingCommand() {
+        allScripts.forEach { (title, script) ->
+            assertFalse("\"$title\" runs a changing command", writingCommand.containsMatchIn(script))
+            assertFalse("\"$title\" redirects into a file", redirectToFile.containsMatchIn(script))
+            assertFalse("\"$title\" changes a setting", Regex("settings\\s+(put|delete)").containsMatchIn(script))
+            assertFalse("\"$title\" writes to the carrier config", Regex("cc\\s+(set-value|clear-values|set-values)").containsMatchIn(script))
+        }
+    }
+
+    @Test
+    fun theModemProfileProbeLooksInTheUsualPlacesAndInTheMountNamespaceOfInit() {
+        val script = ShellDiagnostics.MODEM_PROFILE_SCRIPT
+        listOf("/readonly/firmware/image", "/vendor/firmware_mnt/image", "/firmware/image").forEach { assertTrue(it in script) }
+        assertTrue("nsenter -t 1 -m" in script)
+        assertTrue("oem_sw.txt" in script)
+        assertTrue("it says what it could not read, and why", "/proc/1/ns/mnt" in script && "/proc/mounts" in script)
+    }
+
+    @Test
+    fun theQualcommProbeReadsMethodNamesOnlyAndSaysWhenItCannotUnpack() {
+        val script = ShellDiagnostics.QTI_METHODS_SCRIPT
+        assertTrue("unzip -p" in script)
+        assertTrue("grep -a -o" in script)
+        assertTrue("Nr" in script && "5g" in script)
+        assertTrue("unzip is not available" in script)
+        assertTrue("com.qti.phone" in script)
+    }
+
+    @Test
+    fun theNewProbesCarryTheirOwnTitlesAndLongerWaits() {
+        val probes = ShellDiagnostics.probes(1, userBuild = false)
+        val profile = probes.single { it.title.contains("modem carrier profiles") }
+        val qti = probes.single { it.title.contains("Qualcomm telephony calls about 5G modes") }
+        assertTrue(profile.timeoutMs > 15_000L)
+        assertTrue(qti.timeoutMs > profile.timeoutMs)
+        val shown = ShellDiagnostics.head((1..300).joinToString("\n") { "m$it" }, 140)
+        assertEquals(141, shown.size)
+        assertEquals("… 160 more lines not shown", shown.last())
+    }
+
+    /** The scripts are written for Android's shell, but a syntax slip shows up in any shell: check with the ones this machine has. */
+    @Test
+    fun everyProbeScriptIsValidShell() {
+        val shells = listOf("/bin/sh", "/bin/bash", "/usr/bin/bash", "/bin/dash").map(::File).filter { it.canExecute() }.distinctBy { it.canonicalPath }
+        assumeTrue("no shell to check with", shells.isNotEmpty())
+        val dir = java.nio.file.Files.createTempDirectory("probe-syntax").toFile()
+        try {
+            allScripts.forEachIndexed { index, (title, script) ->
+                val file = File(dir, "probe$index.sh").apply { writeText(script) }
+                shells.forEach { shell ->
+                    val process = ProcessBuilder(shell.path, "-n", file.path).redirectErrorStream(true).start()
+                    val said = process.inputStream.bufferedReader().readText()
+                    assertEquals("\"$title\" in ${shell.path}: $said", 0, process.waitFor())
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }
