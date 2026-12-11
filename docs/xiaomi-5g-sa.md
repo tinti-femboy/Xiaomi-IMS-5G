@@ -40,7 +40,7 @@ Fix 5G first saves the User and Carrier network-type masks, the 5G availability 
 ### Re-attach and the SA check
 
 - **Check SA now** re-reads the live state and gives one of these answers: connected to SA, on 5G NSA, no service, the phone is blocking SA (Fix 5G can open it), the phone side is open but the phone is not on SA, or state unknown. Data on NR means SA. Data on LTE with an NR secondary cell means NSA.
-- **Re-attach (airplane mode, 10 s)**, root only, switches airplane mode on for ten seconds and off again so the modem registers with the new settings. Calls and data stop for that time. If it fails half way, the app turns airplane mode off again.
+- **Re-attach (airplane mode, 10 s)** switches airplane mode on for ten seconds and off again so the modem registers with the new settings. Calls and data stop for that time. With root, the app turns airplane mode off again if the change fails half way. With Shizuku, the cycle runs in a shell of its own, so it finishes even if HyperOS ends the app, and the app reads the airplane-mode setting to confirm it happened.
 - For Telekom SIMs (26201, 26206) the report adds a note about how Telekom provides SA.
 
 ## Install
@@ -52,7 +52,7 @@ The release APKs linked at the top of the README are built from the upstream pro
 
 ## Use it
 
-1. Open the app, choose **Root** and approve Superuser.
+1. Open the app and choose **Root** (approve Superuser) or **Shizuku** (start it first and allow this app). Shizuku is enough for the carrier settings. If your Shizuku server runs as root, which Magisk and KernelSU users get when they start it from a root shell, Copy diagnostics and the shell route below also run as root.
 2. On Home, check the **This phone** tile names your phone, then open **Setup** and read the checks.
 3. Tap **Fix 5G on this device** and confirm.
 4. Tap **Re-attach (airplane mode, 10 s)**, wait a few seconds, then tap **Check SA now**.
@@ -70,6 +70,14 @@ The root test is for the case where Root mode says it cannot create a shell. It 
 - **no answer** - Magisk shows a prompt on screen. On Xiaomi and HyperOS allow **Display pop-up windows while running in the background** for the Magisk app, or allow the app in Magisk's Superuser tab first.
 
 The report holds the phone and ROM, the SIM's carrier and PLMN, the live radio state (service state, data technology, NR state, IMS, reject cause, raw service state), the allowed-network-type masks, the carrier settings that decide 5G and VoNR, the last attempts to change them and which route each took, Shizuku and root status, the radio-related system properties and this app's own warnings and errors. Each part is read separately: one that cannot be read says why, and the rest is still there.
+
+On a phone that is not a Pixel it asks for the **Phone** permission first, because three sections need it. Allow it; if you refuse, the report is still made and says which lines are missing.
+
+The sections that matter when the app's normal reads come back empty (as they did on the first Xiaomi 12 run, where the service state, every network-type mask and the carrier configuration read as nothing, without an error):
+
+- **Transport self-test.** The same call is made through the route the app reads through (Shizuku or the root bridge) and straight from the app. Its last line says which it is: replies are dropped on the way, or the service itself gives this caller nothing, or all is well.
+- **The phone as an ordinary app sees it.** Only Android's public calls: data network type, the display info the status bar is told, service state and the effective carrier configuration. If this says 5G standalone while the app's own check says unknown, the app's reads are what is wrong. NR as the data network type means standalone; LTE with an NR display override means non-standalone.
+- **Shizuku shell sections.** Commands run as whoever the Shizuku server runs as, in a process of their own: `cmd phone cc get-value` (the printed format is kept so it can be read), `cmd phone help`, the 5G lines of `dumpsys telephony.registry`, `carrier_config`, `telephony_ims` and `phone`, and the 5G timeline and matching lines of `logcat -b radio`. Lines about cell locations, phone numbers, messages and calls are dropped.
 
 It does not read the phone number, IMSI, ICCID, IMEI, serial number, cell IDs or tracking areas. IP and MAC addresses and long numbers that arrive inside raw Android text are masked. Read it before you send it anyway: the carrier and operator names, the band and channel numbers and the time are in it.
 
@@ -94,9 +102,10 @@ Root settings are saved and re-applied after a reboot by a boot receiver. MIUI a
 | 5G NSA works, SA never appears | Expected on a phone Telekom does not list. Try the free 5G+ Ultra option with a supported app running and check again while it runs |
 | Settings vanish after a reboot | Allow Autostart and set the battery saver to No restrictions, then run Fix 5G again |
 | IMS is not registered | Restart IMS from the SIM page, or check the VoLTE row in Setup. VoNR and VoLTE calls need IMS |
-| Airplane re-attach fails | Root is needed. The app restores airplane mode if the change fails half way |
+| Airplane re-attach fails | With Shizuku the shell may not be allowed to switch airplane mode on your ROM: the outcome says whether the setting ever turned on. Switch airplane mode on and off by hand in the quick settings instead (about ten seconds) |
 | Root mode says it cannot create a shell | Tap **Copy diagnostics** and read the "Root test" part: it says whether `su` is missing, refusing the app or waiting on a prompt, and names the switch to change |
-| Fix 5G says "could not be read back" | The carrier configuration answered with nothing, so the settings can be neither confirmed nor ruled out. Copy diagnostics shows how the change was sent and what Android said |
+| Fix 5G says "could not be read back" | The carrier configuration answered with nothing, so the settings can be neither confirmed nor ruled out. Fix 5G then tries the Shizuku shell and the public API, and says which one it read through. Copy diagnostics shows how the change was sent and what Android said |
+| Every network-type mask reads 0x0 | That is how an empty reply looks, not a real policy: no phone allows no network type. The app treats it as unreadable and leaves the masks alone |
 
 ## Field-test checklist
 
@@ -116,11 +125,11 @@ Reports exclude phone number, IMSI and ICCID, but cell IDs and signal values can
 
 Done in a Linux container, with no phone attached:
 
-- 154 unit tests pass, with 1 test skipped. That skip was already in the suite. 37 of them are new: device detection (including the cupid case), the carrier profile lookup, the SA verdict rules, the radio-property filter and the Fix 5G planner on non-Tensor phones.
+- 257 unit tests pass, with 1 test skipped. That skip was already in the suite. 140 of them are new: device detection (including the cupid case), the carrier profile lookup, the SA verdict rules, the radio-property filter, the Fix 5G planner on non-Tensor phones, the diagnostics report and its redaction, the root probe, the wording for an unreadable service state, and the parsing of what `cmd phone cc`, `dumpsys` and the radio log print.
 - `ktlintCheck`, `:app:assembleDebug` and `:app:assembleRelease` pass, which includes R8 and Android lint's fatal-severity checks. The root `ktlintCheck` has no app Kotlin sources, as [building](building.md) notes, so it says nothing about the formatting of the new files.
 - Because the documented patched `android.jar` could not be fetched in that container, the build used a stand-in API jar made from Android 16 platform classes (Maven Central `org.robolectric:android-all`). It is a stand-in, not the jar the project's CI uses, so run the CI build as the real check.
 
-**Not done:** running the app on a Xiaomi 12 or any Qualcomm phone, using a Telekom SIM, rendering the new Home and Fix 5G screens, or reading a real SA state. The SA rules are written from how Android reports NR and NSA state and from Telekom's public pages, and none of that has met real hardware yet.
+**Not done:** running the app on a Xiaomi 12 or any Qualcomm phone, using a Telekom SIM, rendering the new Home and Fix 5G screens, or reading a real SA state. The Shizuku shell route, the public-API fallbacks and the transport self-test have never run on a phone, and the exact output of `cmd phone cc` on Android 16 is unverified: the parsing is deliberately loose and the report keeps the raw text. The SA rules are written from how Android reports NR and NSA state and from Telekom's public pages, and none of that has met real hardware yet.
 
 ## How it is built
 
@@ -132,5 +141,8 @@ Done in a Linux container, with no phone attached:
 | `XiaomiSettings.kt` | Opens the MIUI and HyperOS Autostart and battery screens, with fallbacks |
 | `RadioPropertyFilter.kt` | The read-only property filter for diagnostics, widened to Xiaomi ROM and Qualcomm IMS names |
 | `FiveGFix.kt`, `FiveGFixViewModel.kt`, `components/FiveGFixCard.kt` | The Fix 5G plan, flow and Xiaomi card |
+| `ShizukuShell.kt`, `ShellCarrierConfig.kt` | Commands run as the Shizuku user, in a process of their own, and the loose parsing and building of `cmd phone cc` get-value and set-value |
+| `ShellDiagnostics.kt`, `TransportSelfTest.kt`, `PublicApiView.kt` | The report sections: shell commands cut down to the 5G lines, the same call through the app's route and straight from the app, and the phone as an ordinary app sees it |
+| `DiagnosticsCollector.kt`, `DiagnosticsReport.kt`, `RootProbe.kt` | The report itself, its redaction and log filter, and the `su` probe (with the process runner the shell route shares) |
 
 Tensor behaviour is unchanged: the Tensor device list, the modem patches and the Pixel report layout are the same as before.

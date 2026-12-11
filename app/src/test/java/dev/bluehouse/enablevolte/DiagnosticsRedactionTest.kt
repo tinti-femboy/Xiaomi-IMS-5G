@@ -30,6 +30,22 @@ class DiagnosticsRedactionTest {
     }
 
     @Test
+    fun plainCellFieldsAndCoordinatesAreRemovedWhateverTheirSpelling() {
+        assertEquals("ci=[redacted] tac: [redacted]", scrub("ci=1234567 tac: 4711"))
+        assertEquals("eci=[redacted] lac=[redacted]", scrub("eci=0x1a2b3c lac=42"))
+        assertEquals(
+            "latitude=[redacted] longitude=[redacted]",
+            scrub("latitude=52.5200 longitude=13.4050"),
+        )
+    }
+
+    @Test
+    fun wordsThatMerelyEndInACellFieldNameAreLeftAlone() {
+        val text = "specific=1 pci=123 channel=632628 band=78 physical_cid_count=3"
+        assertEquals(text, scrub(text))
+    }
+
+    @Test
     fun ipAddressesAreMasked() {
         assertEquals("from [ip] to [ip].", scrub("from 10.20.30.40 to 192.168.0.1."))
     }

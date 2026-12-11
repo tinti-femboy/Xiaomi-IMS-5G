@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.telephony.SubscriptionInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
@@ -45,7 +46,7 @@ object DiagnosticsCollector {
     )
 
     /** Carrier settings worth reading on every phone: the ones that decide 5G, VoNR and the icons. */
-    private val KEYS_OF_INTEREST = listOf(
+    internal val KEYS_OF_INTEREST = listOf(
         "carrier_nr_availabilities_int_array",
         "vonr_enabled_bool",
         "vonr_setting_visibility_bool",
@@ -78,14 +79,44 @@ object DiagnosticsCollector {
         val label = runCatching { app.applicationInfo.loadLabel(app.packageManager).toString() }.getOrDefault("this app")
         val subscription = subscriptions.firstOrNull { it.subscriptionId == selectedId } ?: subscriptions.firstOrNull()
 
+        val slot = subscription?.simSlotIndex?.takeIf { it >= 0 }
+
         // `su` may wait on a prompt, so it runs beside everything else instead of in front of it.
         val rootTest = async(Dispatchers.IO) {
             DiagnosticsReport.section("Root test: what su says to this app") { RootProbe.run(runner, label) }
         }
+        val selfTest = async(Dispatchers.IO) {
+            DiagnosticsReport.section("Transport self-test: does the route this app reads through carry replies?") {
+                TransportSelfTest.run(app, subscription?.subscriptionId, slot)
+            }
+        }
+        val shell = async(Dispatchers.IO) { shellSections(slot) }
         val others = withContext(Dispatchers.IO) { collectOthers(app, subscriptions, subscription, runner) }
-        val sections = listOf(others.access, rootTest.await(), others.overrides) + others.phone + others.device
+        val sections = listOf(others.access, selfTest.await(), rootTest.await()) + shell.await() +
+            others.phone + listOf(others.overrides) + others.device
 
         DiagnosticsReport.render(header(app), sections, footer())
+    }
+
+    /** Commands run as the Shizuku user, all at once: they do not depend on the forwarding the rest of the app reads through. */
+    private suspend fun shellSections(slot: Int?): List<DiagnosticsSection> = coroutineScope {
+        if (!ShizukuShell.available()) {
+            return@coroutineScope listOf(
+                DiagnosticsSection(
+                    "Shizuku shell",
+                    listOf("Shizuku is not running, or this app has not been allowed to use it, so no command was run as the Shizuku user."),
+                ),
+            )
+        }
+        val probes = ShellDiagnostics.probes(slot).map { probe ->
+            async(Dispatchers.IO) { ShellDiagnostics.run(ShizukuShell.runner, probe) }
+        }
+        val properties = async(Dispatchers.IO) {
+            DiagnosticsReport.section("Shizuku shell: radio and ROM properties it can read, vendor ones included") {
+                propertyLines(ShizukuShell.runner, "the Shizuku user")
+            }
+        }
+        probes.awaitAll() + properties.await()
     }
 
     private class Collected(
@@ -136,6 +167,9 @@ object DiagnosticsCollector {
             access = DiagnosticsReport.section("Access: root and Shizuku") { accessLines(context) },
             overrides = DiagnosticsReport.section("Attempts to change carrier settings") { overrideLines(context, subscriptionId) },
             phone = listOf(
+                DiagnosticsReport.section("The phone as an ordinary app sees it (public Android calls only, no Shizuku, no root)") {
+                    PublicApiView.lines(context, subscriptionId)
+                },
                 DiagnosticsReport.section("SIM cards") { simLines(subscriptions, subscriptionId) },
                 radioSection,
                 standaloneSection,
@@ -253,6 +287,7 @@ object DiagnosticsCollector {
 
     private fun radioLines(radio: SubscriptionModer.RadioDiagnostics): List<String> = buildList {
         add("Service state: ${radio.serviceState}${if (radio.serviceState == "Unknown") "  <- the phone would not say" else ""}")
+        radio.serviceStateVia?.let { add("  (read through $it)") }
         add("Operator: ${radio.operatorName} (${radio.operatorNumeric}), roaming ${radio.roaming}")
         add("Registered PLMN: ${radio.registeredPlmn ?: "not reported"}, registration services ${radio.registrationServices}")
         add(
@@ -312,7 +347,7 @@ object DiagnosticsCollector {
             .forEach { add("$it = ${formatValue(config.get(it))}") }
     }
 
-    private fun formatValue(value: Any?): String = when (value) {
+    internal fun formatValue(value: Any?): String = when (value) {
         null -> "null"
         is IntArray -> value.joinToString(prefix = "[", postfix = "]")
         is LongArray -> value.joinToString(prefix = "[", postfix = "]")
@@ -339,7 +374,7 @@ object DiagnosticsCollector {
         add("This app treats the phone as: ${device.family.label}, modem ${device.modem.label}, named target ${device.namedTarget}")
     }
 
-    private fun propertyLines(runner: CommandRunner): List<String> {
+    private fun propertyLines(runner: CommandRunner, reader: String = "this app"): List<String> {
         val result = runner.run(listOf(GETPROP), COMMAND_WAIT_MS, GETPROP_LIMIT)
         result.startError?.let { error("getprop could not start: $it") }
         if (result.timedOut) error("getprop did not finish in time")
@@ -350,8 +385,8 @@ object DiagnosticsCollector {
             .sorted()
         return buildList {
             add(
-                "${all.size} properties readable by this app, ${matched.size} about the radio, SIM, IMS or ROM " +
-                    "(a property this app may not read is missing, not empty)",
+                "${all.size} properties readable by $reader, ${matched.size} about the radio, SIM, IMS or ROM " +
+                    "(a property $reader may not read is missing, not empty)",
             )
             addAll(matched.take(MAX_PROPERTY_LINES))
             if (matched.size > MAX_PROPERTY_LINES) add("… ${matched.size - MAX_PROPERTY_LINES} more not shown")
@@ -359,7 +394,7 @@ object DiagnosticsCollector {
     }
 
     private fun logLines(runner: CommandRunner): List<String> {
-        val result = runner.run(listOf(LOGCAT, "-d", "-v", "threadtime", "-t", "4000"), COMMAND_WAIT_MS, LOGCAT_LIMIT)
+        val result = runner.run(listOf(LOGCAT, "-d", "-v", "threadtime", "-t", "8000"), COMMAND_WAIT_MS, LOGCAT_LIMIT)
         result.startError?.let { error("logcat could not start: $it") }
         val selected = DiagnosticsLog.select(result.output.lines())
         return if (selected.isEmpty()) {

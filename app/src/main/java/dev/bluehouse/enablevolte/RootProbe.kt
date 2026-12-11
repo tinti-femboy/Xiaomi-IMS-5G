@@ -18,50 +18,70 @@ fun interface CommandRunner {
     fun run(argv: List<String>, timeoutMs: Long, maxChars: Int): CommandResult
 }
 
-/** Runs a command as this app's own user. It asks for nothing a plain process does not already have. */
-object ProcessCommandRunner : CommandRunner {
-    private const val JOIN_AFTER_EXIT_MS = 1_000L
+/**
+ * How to start a process and how to wait for it. The process Shizuku hands out is a remote one that
+ * answers `waitFor(timeout)` differently from a local one, so the two are told apart here and the
+ * rest of the running, reading and cutting off is shared.
+ */
+class ProcessLauncher(
+    val start: (List<String>) -> Process,
+    val waitFor: (Process, Long) -> Boolean = { process, millis -> process.waitFor(millis, TimeUnit.MILLISECONDS) },
+)
 
-    override fun run(argv: List<String>, timeoutMs: Long, maxChars: Int): CommandResult {
-        val process = try {
-            ProcessBuilder(argv)
-                .redirectErrorStream(true)
-                .redirectInput(ProcessBuilder.Redirect.from(File("/dev/null")))
-                .start()
-        } catch (error: Exception) {
-            return CommandResult("", null, startError = DiagnosticsReport.brief(error, frames = 0))
-        }
-        val output = StringBuilder()
-        val reader = Thread {
-            runCatching {
-                process.inputStream.bufferedReader().use { stream ->
-                    val buffer = CharArray(READ_CHUNK)
-                    while (true) {
-                        val count = stream.read(buffer)
-                        if (count < 0) break
-                        synchronized(output) {
-                            val room = maxChars - output.length
-                            if (room > 0) output.append(buffer, 0, minOf(count, room))
-                        }
+private const val READ_CHUNK = 2_048
+private const val JOIN_AFTER_EXIT_MS = 1_000L
+
+/** Starts [argv] through [launcher], reads what it prints (stderr included) up to [maxChars] and gives up after [timeoutMs]. */
+fun runThrough(launcher: ProcessLauncher, argv: List<String>, timeoutMs: Long, maxChars: Int): CommandResult {
+    val process = try {
+        launcher.start(argv)
+    } catch (error: Throwable) {
+        return CommandResult("", null, startError = DiagnosticsReport.brief(error, frames = 0))
+    }
+    val output = StringBuilder()
+    val reader = Thread {
+        runCatching {
+            process.inputStream.bufferedReader().use { stream ->
+                val buffer = CharArray(READ_CHUNK)
+                while (true) {
+                    val count = stream.read(buffer)
+                    if (count < 0) break
+                    synchronized(output) {
+                        val room = maxChars - output.length
+                        if (room > 0) output.append(buffer, 0, minOf(count, room))
                     }
                 }
             }
         }
-        reader.isDaemon = true
-        reader.start()
-        val finished = try {
-            process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
-        } catch (error: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
-        }
-        if (!finished) process.destroyForcibly()
-        reader.join(JOIN_AFTER_EXIT_MS)
-        val text = synchronized(output) { output.toString() }.trim()
-        return CommandResult(text, if (finished) process.exitValue() else null, timedOut = !finished)
     }
+    reader.isDaemon = true
+    reader.start()
+    val finished = try {
+        launcher.waitFor(process, timeoutMs)
+    } catch (error: InterruptedException) {
+        Thread.currentThread().interrupt()
+        false
+    }
+    if (!finished) runCatching { process.destroyForcibly() }
+    reader.join(JOIN_AFTER_EXIT_MS)
+    val text = synchronized(output) { output.toString() }.trim()
+    val code = if (finished) runCatching { process.exitValue() }.getOrNull() else null
+    return CommandResult(text, code, timedOut = !finished)
+}
 
-    private const val READ_CHUNK = 2_048
+/** Runs a command as this app's own user. It asks for nothing a plain process does not already have. */
+object ProcessCommandRunner : CommandRunner {
+    private val launcher = ProcessLauncher(
+        start = { argv ->
+            ProcessBuilder(argv)
+                .redirectErrorStream(true)
+                .redirectInput(ProcessBuilder.Redirect.from(File("/dev/null")))
+                .start()
+        },
+    )
+
+    override fun run(argv: List<String>, timeoutMs: Long, maxChars: Int): CommandResult =
+        runThrough(launcher, argv, timeoutMs, maxChars)
 }
 
 /**
@@ -81,7 +101,6 @@ object RootProbe {
     private val ENVIRONMENT_SCRIPT = """
         echo "id: ${'$'}(id)"
         echo "selinux context: ${'$'}(cat /proc/self/attr/current 2>&1)"
-        echo "selinux mode: ${'$'}(getenforce 2>&1)"
         echo "PATH: ${'$'}PATH"
         echo "su on PATH: ${'$'}(command -v su 2>&1)"
         for p in /system/bin/su /system/xbin/su /sbin/su /debug_ramdisk/su /vendor/bin/su /product/bin/su /odm/bin/su; do

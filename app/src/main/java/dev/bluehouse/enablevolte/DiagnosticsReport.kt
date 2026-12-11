@@ -112,6 +112,11 @@ object DiagnosticsRedaction {
     private val CELL_IDENTITY = Regex(
         "\\b(mCi|mNci|mEci|mCid|mTac|mLac|mCpid|mBasestationId|mNetworkId|mSystemId|mLatitude|mLongitude)=[^,\\s}\\]]+",
     )
+
+    /** The same fields as radio logs and HAL dumps print them: `.tac = 12345`, `nci: 1234567`, `cid=0x1a2b`. */
+    private val CELL_FIELD = Regex(
+        "(?i)(?<![A-Za-z0-9_])(\\.?)(ci|cid|eci|nci|tac|lac|cpid|basestationid|latitude|longitude)(\\s*[=:]\\s*)-?[0-9a-fx.]+",
+    )
     private val MAC = Regex("(?i)(?<![0-9a-f:])(?:[0-9a-f]{2}:){5}[0-9a-f]{2}(?![0-9a-f:])")
     private val IPV6 = Regex("(?i)(?<![0-9a-z:.])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?![0-9a-z:])")
     private val IPV4 = Regex("(?<![0-9A-Za-z.])(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?!\\.?[0-9])")
@@ -129,6 +134,7 @@ object DiagnosticsRedaction {
     fun scrub(text: String): String {
         var out = NAMED_IDENTIFIER.replace(text) { "${it.groupValues[1]}${it.groupValues[2]}[redacted]" }
         out = CELL_IDENTITY.replace(out) { "${it.groupValues[1]}=[redacted]" }
+        out = CELL_FIELD.replace(out) { "${it.groupValues[1]}${it.groupValues[2]}${it.groupValues[3]}[redacted]" }
         out = MAC.replace(out, "[mac]")
         out = IPV6.replace(out) { if (looksLikeIpv6(it.value)) "[ipv6]" else it.value }
         out = IPV4.replace(out) { if (it.value.split('.').all { part -> part.toInt() <= 255 }) "[ip]" else it.value }
@@ -162,9 +168,36 @@ object DiagnosticsLog {
     private val OWN_TAG_PREFIXES = listOf("Shizuku", "libsu", "RootService", "Components:")
     private val WARN_AND_ABOVE = setOf('W', 'E', 'F', 'A')
 
-    /** Warnings, errors and this app's own tags, newest [limit] lines, each cut to [width] characters. */
-    fun select(lines: List<String>, limit: Int = 220, width: Int = 320): List<String> =
-        lines.filter { keeps(it) }.takeLast(limit).map { if (it.length <= width) it else it.take(width) + " …" }
+    /**
+     * Warnings, errors and this app's own tags, newest [limit] lines, each cut to [width] characters. The two
+     * lines Android writes for every call forwarded through Shizuku are left out and counted instead: they
+     * are harmless, and there are hundreds of them, enough to push every useful line out of the window.
+     */
+    fun select(lines: List<String>, limit: Int = 300, width: Int = 320): List<String> {
+        var omitted = 0
+        val kept = lines.filter { line ->
+            if (isForwardingNoise(line)) {
+                omitted++
+                false
+            } else {
+                keeps(line)
+            }
+        }
+        val body = kept.takeLast(limit).map { if (it.length <= width) it else it.take(width) + " …" }
+        return if (omitted == 0) {
+            body
+        } else {
+            listOf(
+                "($omitted log lines saying \"is not a Binder object\" or \"markForBinder\" left out: Android writes them " +
+                    "for every call forwarded through Shizuku, and they do no harm)",
+            ) + body
+        }
+    }
+
+    private fun isForwardingNoise(line: String): Boolean {
+        val tag = THREADTIME.find(line)?.groupValues?.get(2) ?: return false
+        return (tag == "JavaBinder" && "is not a Binder object" in line) || (tag == "Parcel" && "markForBinder" in line)
+    }
 
     private fun keeps(line: String): Boolean {
         val match = THREADTIME.find(line) ?: return false

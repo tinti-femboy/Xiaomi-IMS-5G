@@ -249,7 +249,7 @@ private fun StandaloneFixContent(
             Modifier.fillMaxWidth(),
             enabled = !busy && !ui.loading && !ui.checkingStandalone,
         )
-        if (ui.rootMode) {
+        if (ui.canReattach) {
             Spacer(Modifier.size(6.dp))
             TonalPillButton(
                 if (ui.busy == FiveGFixAction.REATTACH) "Re-attaching…" else "Re-attach (airplane mode, 10 s)",

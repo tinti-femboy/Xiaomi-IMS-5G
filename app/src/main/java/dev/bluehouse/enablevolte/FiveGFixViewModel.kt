@@ -1,6 +1,8 @@
 package dev.bluehouse.enablevolte
 
 import android.app.Application
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
@@ -8,6 +10,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,7 +27,7 @@ enum class FiveGFixAction {
     REMOVE_CAPABILITY_PATCH,
     REBOOT,
 
-    /** Airplane mode for a few seconds so the modem registers again with the new settings (root only). */
+    /** Airplane mode for a few seconds so the modem registers again with the new settings (root, or a Shizuku shell). */
     REATTACH,
 }
 
@@ -32,6 +35,8 @@ data class FiveGFixUiState(
     val loading: Boolean = true,
     val busy: FiveGFixAction? = null,
     val rootMode: Boolean = false,
+    /** Airplane mode can be cycled from here: through the root service, or by a shell Shizuku starts. */
+    val canReattach: Boolean = false,
     val plmn: String? = null,
     val device: DeviceProfile = DeviceProfiles.current,
     val capability: CapabilityPatchStatus? = null,
@@ -78,6 +83,7 @@ class FiveGFixViewModel(
     private suspend fun reload() {
         _state.value = _state.value.copy(loading = _state.value.plan == null)
         val root = rootReady()
+        val canReattach = root || withContext(Dispatchers.IO) { ShizukuShell.available() }
         val (capability, carrier) = withContext(Dispatchers.IO) {
             // The modem files these read exist only on Tensor Pixels.
             if (root && device.hasTensorModemTools) {
@@ -91,6 +97,7 @@ class FiveGFixViewModel(
         _state.value = _state.value.copy(
             loading = false,
             rootMode = root,
+            canReattach = canReattach,
             capability = capability,
             carrier = carrier,
             plan = FiveGFixPlanner.plan(device, capability, carrier, plmn),
@@ -184,10 +191,16 @@ class FiveGFixViewModel(
                     lines += "The phone's carrier configuration could not be read back ($answer). " +
                         "The lines below say what could not be read, not what failed to apply."
                 }
+                result.readVia?.let {
+                    lines += "The normal read of the carrier configuration came back empty, so it was read through $it instead."
+                }
                 lines += "VoLTE: ${onOff(result.volte, result.readable)}"
                 result.vonr?.let { lines += "VoNR: ${onOff(it, result.readable)}" }
                 lines += "5G (NSA + SA): ${onOff(result.nrModes, result.readable)}"
                 result.networkTypesOpen?.let { lines += "5G in the network-type policy: ${onOff(it)}" }
+                if (result.networkTypesUnreadable) {
+                    lines += "Network-type policy: the phone gave no readable answer, so it was left as it is."
+                }
                 lines += "LTE+ icon: ${if (result.readable) onOff(result.ltePlusIcon) else UNREADABLE}"
                 result.overrideNote?.let { lines += "How the change was sent: $it" }
                 if (tensor) {
@@ -241,20 +254,53 @@ class FiveGFixViewModel(
                 CarrierModer(getApplication()).reboot("Pixel IMS 5G: load modem patches")
                 lines += "Rebooting…"
             }
-            FiveGFixAction.REATTACH -> {
-                val cycle = org.json.JSONObject(PrivilegeManager.cycleAirplaneMode(REATTACH_OFF_SECONDS))
-                lines += if (cycle.optBoolean("ok")) {
-                    "Airplane mode was on for $REATTACH_OFF_SECONDS seconds and is off again. " +
-                        "Give the phone a few seconds to register, then check standalone 5G."
-                } else {
-                    "Stopped: ${cycle.optString("message", "the phone refused the airplane-mode change")}"
-                }
-            }
+            FiveGFixAction.REATTACH -> lines += reattach()
         }
         if (_state.value.rebootNeeded && action != FiveGFixAction.REBOOT) {
             lines += "Reboot to finish: the modem reads these files only when it starts."
         }
         return lines
+    }
+
+    /** Airplane mode on for [REATTACH_OFF_SECONDS] seconds: through the root service, or else by a shell Shizuku starts. */
+    private suspend fun reattach(): String {
+        if (rootReady()) {
+            val cycle = org.json.JSONObject(PrivilegeManager.cycleAirplaneMode(REATTACH_OFF_SECONDS))
+            return if (cycle.optBoolean("ok")) {
+                REATTACHED
+            } else {
+                "Stopped: ${cycle.optString("message", "the phone refused the airplane-mode change")}"
+            }
+        }
+        check(ShizukuShell.available()) { "Shizuku is not running, or this app is not allowed to use it" }
+        val started = ShizukuShell.runner.run(
+            ShizukuShell.script(ShizukuShell.airplaneCycleScript(REATTACH_OFF_SECONDS)),
+            SHELL_START_WAIT_MS,
+            SHELL_START_CHARS,
+        )
+        started.startError?.let { return "Stopped: the shell could not start ($it)" }
+        // The cycle runs in a shell of its own, so the setting is what shows that it happened.
+        val resolver = getApplication<Application>().contentResolver
+
+        fun airplaneMode() = Settings.Global.getInt(resolver, Settings.Global.AIRPLANE_MODE_ON, -1)
+        if (!waitUntil(AIRPLANE_ON_WAIT_MS) { airplaneMode() == 1 }) {
+            val printed = started.output.trim().take(SHELL_NOTE_CHARS)
+            return "Stopped: airplane mode did not switch on." + if (printed.isEmpty()) "" else " The shell printed: $printed"
+        }
+        return if (waitUntil((REATTACH_OFF_SECONDS + AIRPLANE_OFF_SLACK_SECONDS) * MS_PER_SECOND) { airplaneMode() == 0 }) {
+            REATTACHED
+        } else {
+            "Airplane mode is still on. It should switch off by itself; if it does not, turn it off in the quick settings."
+        }
+    }
+
+    private suspend fun waitUntil(limitMs: Long, condition: () -> Boolean): Boolean {
+        val end = SystemClock.elapsedRealtime() + limitMs
+        while (SystemClock.elapsedRealtime() < end) {
+            if (condition()) return true
+            delay(POLL_MS)
+        }
+        return condition()
     }
 
     private fun markReboot() {
@@ -271,6 +317,15 @@ class FiveGFixViewModel(
         private const val TAG = "FiveGFix"
         private const val UNREADABLE = "could not be read back"
         private const val REATTACH_OFF_SECONDS = 10
+        private const val AIRPLANE_ON_WAIT_MS = 6_000L
+        private const val AIRPLANE_OFF_SLACK_SECONDS = 8
+        private const val MS_PER_SECOND = 1_000L
+        private const val POLL_MS = 250L
+        private const val SHELL_START_WAIT_MS = 10_000L
+        private const val SHELL_START_CHARS = 4_000
+        private const val SHELL_NOTE_CHARS = 160
+        private const val REATTACHED = "Airplane mode was on for about $REATTACH_OFF_SECONDS seconds and is off again. " +
+            "Give the phone a few seconds to register, then check standalone 5G."
         private const val STANDALONE_FOLLOW_UP =
             "The modem needs a few seconds, or a re-attach, to register with the new settings. " +
                 "Standalone 5G is checked below; use Check SA now to repeat it."

@@ -136,6 +136,27 @@ class DiagnosticsReportTest {
     }
 
     @Test
+    fun theLogLeavesOutTheNoiseShizukuForwardingWritesAndSaysHowMuch() {
+        val noise = listOf(
+            logLine('W', "JavaBinder", "ibinderForJavaObject: 0x75dff126c0 is not a Binder object"),
+            logLine('E', "Parcel", "Native binder in markForBinder is null for non-null jobject"),
+        )
+        val real = logLine('W', "CarrierModer", "Unable to read service state")
+        val selected = DiagnosticsLog.select(noise + noise + listOf(real))
+        assertEquals(2, selected.size)
+        assertTrue(selected.first().startsWith("(4 log lines saying"))
+        assertTrue(selected.last().endsWith("Unable to read service state"))
+    }
+
+    @Test
+    fun aLogLineFromTheSameTagsThatSaysSomethingElseIsKept() {
+        val other = logLine('E', "JavaBinder", "!!! FAILED BINDER TRANSACTION !!!  (parcel size = 4096)")
+        val selected = DiagnosticsLog.select(listOf(other, logLine('E', "Parcel", "Reading a bad parcel")))
+        assertEquals(2, selected.size)
+        assertFalse(selected.first().startsWith("("))
+    }
+
+    @Test
     fun theLogKeepsOnlyTheNewestLinesAndCutsLongOnes() {
         val many = (1..500).map { logLine('W', "Tag", "message $it") }
         val selected = DiagnosticsLog.select(many, limit = 50)

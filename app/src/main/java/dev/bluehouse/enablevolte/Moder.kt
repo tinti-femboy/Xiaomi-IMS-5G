@@ -152,6 +152,10 @@ private const val READ_BACK_PAUSE_MS = 700L
 private const val SHOWS_CHANGE_READS = 3
 private const val SHOWS_CHANGE_PAUSE_MS = 500L
 private const val TRACE_NOTE_ENTRIES = 4
+private const val READ_VIA_SHELL = "the Shizuku shell"
+private const val MAX_SHELL_SLOT = 9
+private const val KEY_NOTE_CHARS = 36
+private const val ANSWER_NOTE_CHARS = 60
 
 class CarrierModer(
     private val context: Context,
@@ -285,6 +289,16 @@ class SubscriptionModer(
             "persist.dbg.wfc_avail_ovr" to "1",
             "persist.dbg.vt_avail_ovr" to "1",
         )
+
+        /**
+         * The IMS issue the service state settles by itself, or null when the SIM is in service and the checks go on.
+         * An unreadable state is not "no service": on phones other than Tensor Pixels it is reported as unreadable.
+         */
+        internal fun serviceIssue(inService: Boolean?, tensorPixel: Boolean): ImsIssue? = when {
+            inService == true -> null
+            inService == null && !tensorPixel -> ImsIssue.STATUS_UNAVAILABLE
+            else -> ImsIssue.NO_CELLULAR_SERVICE
+        }
     }
 
     enum class ImsIssue {
@@ -399,6 +413,10 @@ class SubscriptionModer(
         val configKeys: Int? = null,
         /** How the change was sent, for example "broker: FAILED; direct: returned without error". */
         val overrideNote: String? = null,
+        /** Set when the settings above came from another route because the normal read came back empty. */
+        val readVia: String? = null,
+        /** The network-type masks could not be read, so the policy was left as it is. */
+        val networkTypesUnreadable: Boolean = false,
     ) {
         /** The carrier configuration answered with real content, so a "false" above means off, not unreadable. */
         val readable: Boolean get() = (configKeys ?: 0) > 0
@@ -433,6 +451,7 @@ class SubscriptionModer(
             )
         }
         val networkTypesOpen = if (openNetworkTypes) openNrNetworkTypes() else null
+        val networkTypesUnreadable = openNetworkTypes && networkTypesOpen == null
         val ca = if (getTensorLteCaEnabled() == true) true else setTensorLteCaEnabled(true)
         restartIMSRegistration()
         settlePause(750)
@@ -443,6 +462,7 @@ class SubscriptionModer(
             ltePlusIcon = !getBooleanValue(CarrierConfigManager.KEY_HIDE_LTE_PLUS_DATA_ICON_BOOL),
             lteCa = ca,
             networkTypesOpen = networkTypesOpen,
+            networkTypesUnreadable = networkTypesUnreadable,
             configKeys = readConfigKeyCount(),
         )
         var result = readBack()
@@ -454,9 +474,61 @@ class SubscriptionModer(
                 result = readBack()
             }
         }
+        if (!result.readable && ShizukuShell.available()) result = shellReadBack(result, vonrSupported)
         val sent = OverrideTrace.recent(context, subscriptionId).takeLast(TRACE_NOTE_ENTRIES)
         return result.copy(overrideNote = sent.takeIf { it.isNotEmpty() }?.joinToString("; ") { it.display() })
     }
+
+    /**
+     * Reads the settings Fix 5G sets through the phone's own shell command, for phones where the normal read comes
+     * back empty. The raw answers are kept in the trace so a report shows what the shell really printed.
+     */
+    private fun shellReadBack(previous: FiveGSettingsResult, vonrSupported: Boolean): FiveGSettingsResult {
+        val slot = shellSlot() ?: return previous
+        val keys = buildList {
+            add(CarrierConfigManager.KEY_CARRIER_VOLTE_AVAILABLE_BOOL)
+            add(CarrierConfigManager.KEY_HIDE_LTE_PLUS_DATA_ICON_BOOL)
+            add(CarrierConfigManager.KEY_CARRIER_NR_AVAILABILITIES_INT_ARRAY)
+            if (vonrSupported) {
+                add(CarrierConfigManager.KEY_VONR_ENABLED_BOOL)
+                add(CarrierConfigManager.KEY_VONR_SETTING_VISIBILITY_BOOL)
+            }
+        }
+        val answers = runCatching { ShellCarrierConfig.read(ShizukuShell.runner, slot, keys) }.getOrNull()
+        if (answers == null) {
+            OverrideTrace.record(context, subscriptionId, "shell read-back", "could not run", "slot $slot")
+            return previous
+        }
+        val understood = answers.count { it.understood }
+        OverrideTrace.record(
+            context,
+            subscriptionId,
+            "shell read-back",
+            "$understood of ${answers.size} understood",
+            answers.joinToString(" | ") { answer -> "${answer.key.take(KEY_NOTE_CHARS)}=${answer.raw.trim().take(ANSWER_NOTE_CHARS)}" },
+        )
+        if (understood == 0) return previous
+        val byKey = answers.associateBy { it.key }
+        val nrModes = byKey[CarrierConfigManager.KEY_CARRIER_NR_AVAILABILITIES_INT_ARRAY]?.ints
+        return previous.copy(
+            volte = byKey[CarrierConfigManager.KEY_CARRIER_VOLTE_AVAILABLE_BOOL]?.boolean == true,
+            vonr = if (vonrSupported) {
+                byKey[CarrierConfigManager.KEY_VONR_ENABLED_BOOL]?.boolean == true &&
+                    byKey[CarrierConfigManager.KEY_VONR_SETTING_VISIBILITY_BOOL]?.boolean == true
+            } else {
+                null
+            },
+            nrModes = nrModes != null &&
+                nrModes.contains(CarrierConfigManager.CARRIER_NR_AVAILABILITY_NSA) &&
+                nrModes.contains(CarrierConfigManager.CARRIER_NR_AVAILABILITY_SA),
+            ltePlusIcon = byKey[CarrierConfigManager.KEY_HIDE_LTE_PLUS_DATA_ICON_BOOL]?.boolean == false,
+            configKeys = understood,
+            readVia = READ_VIA_SHELL,
+        )
+    }
+
+    /** The SIM slot for a shell command, or null when it cannot be found. */
+    private fun shellSlot(): Int? = runCatching { simSlotIndex }.getOrNull()?.takeIf { it in 0..MAX_SHELL_SLOT }
 
     /** How many settings the carrier configuration returns, or null when it cannot be read; 0 is an empty answer. */
     private fun readConfigKeyCount(): Int? = try {
@@ -470,14 +542,17 @@ class SubscriptionModer(
      * Adds NR and LTE to the user and carrier network-type masks when either leaves one out, and
      * does nothing otherwise, so a phone that already allows 5G keeps its own preference.
      */
-    private fun openNrNetworkTypes(): Boolean {
+    private fun openNrNetworkTypes(): Boolean? {
         val phone = this.loadCachedInterface { telephony }
         val needed = TelephonyManager.NETWORK_TYPE_BITMASK_NR or TelephonyManager.NETWORK_TYPE_BITMASK_LTE
-        val readable = listOf(
+        val masks = listOf(
             TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_USER,
             TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_CARRIER,
-        ).mapNotNull { reason -> runCatching { phone.getAllowedNetworkTypesForReason(subscriptionId, reason) }.getOrNull() }
-        if (readable.isNotEmpty() && readable.all { it and needed == needed }) return true
+        ).map { reason -> runCatching { phone.getAllowedNetworkTypesForReason(subscriptionId, reason) }.getOrNull() }
+        // No answer, or a mask of 0 (an empty reply), says nothing about the policy: leave it as it is.
+        if (masks.any { it == null || it == 0L }) return null
+        val readable = masks.filterNotNull()
+        if (readable.all { it and needed == needed }) return true
         if (!setRadioMode(1, recordChange = false)) return false
         return listOf(
             TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_USER,
@@ -543,6 +618,8 @@ class SubscriptionModer(
         val carrierReason = TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_CARRIER
         val currentUser = phone.getAllowedNetworkTypesForReason(subscriptionId, userReason)
         val currentCarrier = phone.getAllowedNetworkTypesForReason(subscriptionId, carrierReason)
+        // A mask of 0 is an empty reply. Adding NR and LTE to it would drop every other network type the phone allows.
+        if (currentUser == 0L || currentCarrier == 0L) return false
         if (recordChange) saveChangeSnapshot("Radio profile changed")
         val prefs = context.getSharedPreferences(NETWORK_PREFS, Context.MODE_PRIVATE)
         val originalKey = ORIGINAL_MASK_PREFIX + subscriptionId
@@ -594,43 +671,53 @@ class SubscriptionModer(
         val phone = this.loadCachedInterface { telephony }
         val bands = try { getBandSelection() } catch (_: Exception) { BandSelection(intArrayOf(), intArrayOf()) }
         val prefs = context.getSharedPreferences(NETWORK_PREFS, Context.MODE_PRIVATE)
-        prefs.edit()
+
+        // A mask of 0 is what an empty reply reads as, never a real setting. Keeping it would make Undo write 0 back,
+        // which allows no network type at all, so it is kept as "not known" (-1) and Undo leaves that mask alone.
+        fun mask(reason: Int): Long = phone.getAllowedNetworkTypesForReason(subscriptionId, reason).takeIf { it != 0L } ?: -1L
+        // The same for the carrier's 5G modes: an unreadable configuration is not an empty list.
+        val nrAvailability = runCatching { readConfigSnapshot() }.getOrNull()
+            ?.takeIf { it.size() > 0 }
+            ?.getIntArray(CarrierConfigManager.KEY_CARRIER_NR_AVAILABILITIES_INT_ARRAY)
+        val editor = prefs.edit()
             .putString(LAST_ACTION_PREFIX + subscriptionId, action)
-            .putLong(
-                LAST_USER_MASK_PREFIX + subscriptionId,
-                phone.getAllowedNetworkTypesForReason(subscriptionId, TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_USER),
-            )
-            .putLong(
-                LAST_CARRIER_MASK_PREFIX + subscriptionId,
-                phone.getAllowedNetworkTypesForReason(subscriptionId, TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_CARRIER),
-            )
+            .putLong(LAST_USER_MASK_PREFIX + subscriptionId, mask(TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_USER))
+            .putLong(LAST_CARRIER_MASK_PREFIX + subscriptionId, mask(TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_CARRIER))
             .putString(LAST_LTE_BANDS_PREFIX + subscriptionId, encode(bands.lteBands))
             .putString(LAST_NR_BANDS_PREFIX + subscriptionId, encode(bands.nrBands))
-            .putString(
-                LAST_NR_AVAIL_PREFIX + subscriptionId,
-                encode(getIntArrayValue(CarrierConfigManager.KEY_CARRIER_NR_AVAILABILITIES_INT_ARRAY)),
-            )
             .putInt(LAST_PROFILE_MODE_PREFIX + subscriptionId, prefs.getInt(PROFILE_MODE_PREFIX + subscriptionId, 0))
             .putInt(
                 LAST_CA_PREFIX + subscriptionId,
                 when (getTensorLteCaEnabled()) { true -> 1; false -> 0; null -> -1 },
             )
-            .apply()
+        if (nrAvailability != null) {
+            editor.putString(LAST_NR_AVAIL_PREFIX + subscriptionId, encode(nrAvailability))
+        } else {
+            editor.remove(LAST_NR_AVAIL_PREFIX + subscriptionId)
+        }
+        editor.apply()
     }
 
     val lastChangeDescription: String?
         get() = context.getSharedPreferences(NETWORK_PREFS, Context.MODE_PRIVATE)
             .getString(LAST_ACTION_PREFIX + subscriptionId, null)
 
-    fun hasCellularService(): Boolean {
-        return try {
-            val state = this.loadCachedInterface { telephony }
+    /**
+     * Whether the SIM is in service: true or false when Android says so, null when nothing answered. The privileged
+     * read comes first; where it answers nothing, the service state an ordinary app is given is used instead.
+     */
+    fun cellularServiceOrNull(): Boolean? {
+        val privileged = try {
+            this.loadCachedInterface { telephony }
                 .getServiceStateForSlot(simSlotIndex, false, false, "com.android.shell", null)
-            state?.state == ServiceState.STATE_IN_SERVICE
         } catch (_: Exception) {
-            false
+            null
         }
+        val state = privileged ?: publicServiceState() ?: return null
+        return state.state == ServiceState.STATE_IN_SERVICE
     }
+
+    fun hasCellularService(): Boolean = cellularServiceOrNull() == true
 
     suspend fun undoLastChange(restoreBands: Boolean = true): Boolean {
         val prefs = context.getSharedPreferences(NETWORK_PREFS, Context.MODE_PRIVATE)
@@ -649,12 +736,14 @@ class SubscriptionModer(
                 setAllowedNetworkTypesForReason(phone, TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_CARRIER, carrier)
             }.getOrDefault(false) && restored
         }
-        restored = runCatching {
-            updateCarrierConfig(
-                CarrierConfigManager.KEY_CARRIER_NR_AVAILABILITIES_INT_ARRAY,
-                decode(prefs.getString(LAST_NR_AVAIL_PREFIX + subscriptionId, "")),
-            )
-        }.isSuccess && restored
+        if (prefs.contains(LAST_NR_AVAIL_PREFIX + subscriptionId)) {
+            restored = runCatching {
+                updateCarrierConfig(
+                    CarrierConfigManager.KEY_CARRIER_NR_AVAILABILITIES_INT_ARRAY,
+                    decode(prefs.getString(LAST_NR_AVAIL_PREFIX + subscriptionId, "")),
+                )
+            }.isSuccess && restored
+        }
         // Some Pixel 6 radio builds reject system-selection-channel reads and resets. Continue
         // restoring all other gates and report the band limitation instead of abandoning rollback.
         if (restoreBands) {
@@ -757,6 +846,8 @@ class SubscriptionModer(
         val cells: List<CellSnapshot>,
         val cellBandwidthsKhz: List<Int> = emptyList(),
         val cellsScopedToSubscription: Boolean = false,
+        /** Set when the service state came from another route because the privileged read had nothing. */
+        val serviceStateVia: String? = null,
     )
 
     data class CellSnapshot(
@@ -817,12 +908,14 @@ class SubscriptionModer(
         }
         val lteCells = cells.filterIsInstance<CellInfoLte>()
         val nrCells = cells.filterIsInstance<CellInfoNr>()
-        val state = try {
+        val privilegedState = try {
             phone.getServiceStateForSlot(simSlotIndex, false, false, "com.android.shell", null)
         } catch (e: Exception) {
             Log.w(TAG, "Unable to read service state", e)
             null
         }
+        val publicState = if (privilegedState == null) publicServiceState() else null
+        val state = privilegedState ?: publicState
         val registration = state?.getNetworkRegistrationInfo(
             NetworkRegistrationInfo.DOMAIN_PS,
             AccessNetworkConstants.TRANSPORT_TYPE_WWAN,
@@ -1018,7 +1111,16 @@ class SubscriptionModer(
             cells = cellSnapshots,
             cellsScopedToSubscription = refreshedCells != null && cells === refreshedCells,
             cellBandwidthsKhz = runCatching { state?.cellBandwidths?.filter { it > 0 && it != Int.MAX_VALUE }.orEmpty() }.getOrDefault(emptyList()),
+            serviceStateVia = if (publicState != null) "the public telephony API, because the privileged read came back empty" else null,
         )
+    }
+
+    /** The service state an ordinary app is given. Null without the Phone permission, and always null on Tensor Pixels. */
+    private fun publicServiceState(): ServiceState? {
+        if (DeviceProfiles.current.isTensorPixel) return null
+        return runCatching {
+            context.getSystemService(TelephonyManager::class.java)?.createForSubscriptionId(subscriptionId)?.serviceState
+        }.getOrNull()
     }
 
     private fun Int.validSignalValue(): Int? =
@@ -1041,6 +1143,8 @@ class SubscriptionModer(
             val mask = runCatching {
                 phone.getAllowedNetworkTypesForReason(subscriptionId, reason)
             }.getOrNull()
+                // No phone allows nothing at all: a mask of 0 on another phone is an empty reply, not a policy.
+                ?.takeUnless { it == 0L && !DeviceProfiles.current.isTensorPixel }
             NetworkGate(
                 reason = reason,
                 label = label,
@@ -1374,7 +1478,9 @@ class SubscriptionModer(
     fun diagnoseIms(): ImsDiagnosis {
         return try {
             if (isIMSRegistered) return ImsDiagnosis(true, ImsIssue.REGISTERED)
-            if (!hasCellularService()) return ImsDiagnosis(false, ImsIssue.NO_CELLULAR_SERVICE)
+            serviceIssue(cellularServiceOrNull(), DeviceProfiles.current.isTensorPixel)?.let {
+                return ImsDiagnosis(false, it)
+            }
             if (!isVoLteConfigEnabled) return ImsDiagnosis(false, ImsIssue.VOLTE_DISABLED_BY_CONFIG)
             val mask = this.loadCachedInterface { telephony }.getAllowedNetworkTypesForReason(
                 subscriptionId,
@@ -1796,6 +1902,27 @@ class SubscriptionModer(
 
         /** An instrumentation started through the shell user, which makes the call from inside this app. */
         BROKER("broker"),
+
+        /** `cmd phone cc` run as the Shizuku user: the phone process applies it, so no Binder reply is involved. */
+        SHELL("shell"),
+    }
+
+    /**
+     * Sends [bundle] with the phone's shell command, or clears every override when it is null. Asks for an override that
+     * survives a restart first and for one that lasts until the next restart if the phone refuses that.
+     */
+    private fun overrideConfigViaShell(bundle: Bundle?) {
+        check(ShizukuShell.available()) { "Shizuku is not running, or this app is not allowed to use it" }
+        val slot = shellSlot() ?: throw IllegalStateException("The SIM slot of subscription $subscriptionId could not be found")
+        var outcome = ShellCarrierConfig.write(ShizukuShell.runner, slot, bundle)
+        if (!outcome.ok && bundle != null) {
+            val retry = ShellCarrierConfig.write(ShizukuShell.runner, slot, bundle, persistent = false)
+            if (retry.accepted.size > outcome.accepted.size) outcome = retry
+        }
+        if (!outcome.ok) {
+            val printed = outcome.raw.lines().map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("@@") }.orEmpty()
+            throw IllegalStateException("The shell refused ${outcome.refused.joinToString().ifEmpty { "the change" }}: ${printed.take(ANSWER_NOTE_CHARS)}")
+        }
     }
 
     /** Pixels with a 2025-10 or later security patch need the broker; the date is a rule learned on Pixels. */
@@ -1813,6 +1940,7 @@ class SubscriptionModer(
             when (route) {
                 OverrideRoute.DIRECT -> overrideConfigDirectly(bundle)
                 OverrideRoute.BROKER -> overrideConfigUsingBroker(bundle, failOnTimeout)
+                OverrideRoute.SHELL -> overrideConfigViaShell(bundle)
             }
             val tookMs = SystemClock.elapsedRealtime() - started
             OverrideTrace.record(context, subscriptionId, route.label, "returned without error", "$tookMs ms")
@@ -1823,16 +1951,36 @@ class SubscriptionModer(
         }
     }
 
-    /** Whether the carrier configuration now shows a boolean this change set. Unreadable counts as not shown. */
+    /**
+     * Whether the carrier configuration now shows a boolean this change set. When the normal read answers with
+     * nothing at all, the phone's shell is asked instead; if that says nothing either, the change counts as not shown.
+     */
     private fun showsChange(delta: Bundle?): Boolean {
         val key = delta?.keySet()?.firstOrNull { delta.get(it) is Boolean } ?: return true
         val expected = delta.getBoolean(key)
+        var answered = false
         for (attempt in 1..SHOWS_CHANGE_READS) {
             val config = runCatching { readConfigSnapshot() }.getOrNull()
+            if (config != null && config.size() > 0) answered = true
             if (config != null && config.containsKey(key) && config.getBoolean(key) == expected) return true
             if (attempt < SHOWS_CHANGE_READS) settlePause(SHOWS_CHANGE_PAUSE_MS)
         }
-        return false
+        return !answered && shellShows(key, expected)
+    }
+
+    private fun shellShows(key: String, expected: Boolean): Boolean {
+        if (!ShizukuShell.available()) return false
+        val slot = shellSlot() ?: return false
+        val answer = runCatching { ShellCarrierConfig.read(ShizukuShell.runner, slot, listOf(key)) }.getOrNull()?.firstOrNull()
+            ?: return false
+        OverrideTrace.record(
+            context,
+            subscriptionId,
+            "shell read-back",
+            if (answer.boolean == expected) "shows the change" else "does not show the change",
+            "${key.take(KEY_NOTE_CHARS)}=${answer.raw.trim().take(ANSWER_NOTE_CHARS)}",
+        )
+        return answer.boolean == expected
     }
 
     private fun overrideConfig(bundle: Bundle?) {
@@ -1842,17 +1990,22 @@ class SubscriptionModer(
             tryRoute(first, bundle, failOnTimeout = false)?.let { throw it }
             return
         }
-        // On other phones the route is a guess made from the security-patch date, so a failure on one tries the other.
+        // On other phones the route is a guess made from the security-patch date, so a route that fails, or
+        // that the carrier configuration does not show afterwards, is followed by the next: the other Binder
+        // route, then the phone's shell where Shizuku offers one.
         val second = if (first == OverrideRoute.BROKER) OverrideRoute.DIRECT else OverrideRoute.BROKER
-        val firstError = tryRoute(first, bundle?.let { Bundle(it) }, failOnTimeout = true)
-        if (firstError == null && showsChange(bundle)) return
-        val secondError = tryRoute(second, bundle?.let { Bundle(it) }, failOnTimeout = true)
-        if (firstError == null || secondError == null) return
+        val routes = listOfNotNull(first, second, OverrideRoute.SHELL.takeIf { ShizukuShell.available() })
+        val errors = LinkedHashMap<OverrideRoute, Throwable?>()
+        for (route in routes) {
+            val error = tryRoute(route, bundle?.let { Bundle(it) }, failOnTimeout = true)
+            errors[route] = error
+            if (error == null && showsChange(bundle)) return
+        }
+        if (errors.values.any { it == null }) return
         throw IllegalStateException(
-            "Android did not take the carrier-settings change by either route. " +
-                "${first.label}: ${DiagnosticsReport.brief(firstError, frames = 0)}. " +
-                "${second.label}: ${DiagnosticsReport.brief(secondError, frames = 0)}",
-            firstError,
+            "Android did not take the carrier-settings change by ${if (errors.size > 2) "any" else "either"} route. " +
+                errors.entries.joinToString(". ") { (route, error) -> "${route.label}: ${DiagnosticsReport.brief(error!!, frames = 0)}" },
+            errors.values.first(),
         )
     }
 
@@ -1956,8 +2109,7 @@ class SubscriptionModer(
 
     fun restartIMSRegistration() {
         val telephony = this.loadCachedInterface { telephony }
-        val sub = this.loadCachedInterface { sub }
-        telephony.resetIms(sub.getSlotIndex(this.subscriptionId))
+        telephony.resetIms(simSlotIndex)
     }
 
     fun getStringValue(key: String): String? {
@@ -2060,12 +2212,23 @@ class SubscriptionModer(
         iCclInstance: ICarrierConfigLoader,
         subscriptionId: Int,
     ): PersistableBundle? {
+        val privileged = privilegedConfigForSubId(iCclInstance, subscriptionId)
+        if (privileged != null && privileged.size() > 0) return privileged
+        return publicConfigForSubId(subscriptionId) ?: privileged
+    }
+
+    private fun privilegedConfigForSubId(
+        iCclInstance: ICarrierConfigLoader,
+        subscriptionId: Int,
+    ): PersistableBundle? {
+        // An empty answer for the package name would make the next call anonymous; the shell's name always passes the check.
+        val callingPackage = iCclInstance.defaultCarrierServicePackageName ?: "com.android.shell"
         try {
-            return iCclInstance.getConfigForSubIdWithFeature(subscriptionId, iCclInstance.defaultCarrierServicePackageName, "")
+            return iCclInstance.getConfigForSubIdWithFeature(subscriptionId, callingPackage, "")
         } catch (e: NoSuchMethodError) {
         }
         try {
-            return iCclInstance.getConfigForSubId(subscriptionId, iCclInstance.defaultCarrierServicePackageName)
+            return iCclInstance.getConfigForSubId(subscriptionId, callingPackage)
         } catch (e: NoSuchMethodError) {
         }
         try {
@@ -2076,8 +2239,20 @@ class SubscriptionModer(
         return HiddenApi.call(
             iCclInstance,
             "getConfigForSubId",
-            HiddenApi.Args(ints = listOf(subscriptionId), strings = listOf(iCclInstance.defaultCarrierServicePackageName, "")),
+            HiddenApi.Args(ints = listOf(subscriptionId), strings = listOf(callingPackage, "")),
         ) as? PersistableBundle
+    }
+
+    /**
+     * The effective carrier configuration, overrides included, as Android tells any app that may read the phone
+     * state. On phones other than Pixels it stands in when the privileged read comes back empty, which happens on
+     * some ROMs. Null without the Phone permission, and always null on Tensor Pixels, which keep their own route.
+     */
+    private fun publicConfigForSubId(subscriptionId: Int): PersistableBundle? {
+        if (DeviceProfiles.current.isTensorPixel) return null
+        return runCatching {
+            context.getSystemService(CarrierConfigManager::class.java)?.getConfigForSubId(subscriptionId)
+        }.getOrNull()?.takeIf { it.size() > 0 }
     }
 
     /**
@@ -2095,8 +2270,21 @@ class SubscriptionModer(
         return this.getConfigForSubId(this.loadCachedInterface { carrierConfigLoader }, subscriptionId)
     }
 
+    /**
+     * The slot of this subscription. On phones other than Pixels the subscription list is asked first, because the
+     * single lookup can come back as 0 through Shizuku whatever the slot is, which points every slot-based call at
+     * the wrong SIM; each entry of the list names its own slot.
+     */
     val simSlotIndex: Int
-        get() = this.loadCachedInterface { sub }.getSlotIndex(subscriptionId)
+        get() {
+            if (!DeviceProfiles.current.isTensorPixel) {
+                val listed = runCatching {
+                    CarrierModer(context).subscriptions.firstOrNull { it.subscriptionId == subscriptionId }?.simSlotIndex
+                }.getOrNull()
+                if (listed != null && listed >= 0) return listed
+            }
+            return this.loadCachedInterface { sub }.getSlotIndex(subscriptionId)
+        }
 
     val isVoLteConfigEnabled: Boolean
         get() = this.getBooleanValue(CarrierConfigManager.KEY_CARRIER_VOLTE_AVAILABLE_BOOL)

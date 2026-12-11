@@ -1,8 +1,12 @@
 package dev.bluehouse.enablevolte.pages
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
 import android.telephony.SubscriptionInfo
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalContext
@@ -49,20 +53,40 @@ fun SetupPage(subscriptions: List<SubscriptionInfo>, navController: NavControlle
     }
     val scope = rememberCoroutineScope()
     var collecting by remember { mutableStateOf(false) }
+    var afterPhonePermission by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val phonePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        // Granted or not, the report is made: without the permission it says so where it matters.
+        afterPhonePermission?.invoke()
+        afterPhonePermission = null
+    }
+    // On phones other than Pixels the report also shows the phone as an ordinary app sees it, and 5G settings that
+    // come back empty are read that way too. Both need the Phone permission, so it is asked for before a report.
+    val withPhonePermission: (() -> Unit) -> Unit = { action ->
+        val missing = !device.hasTensorModemTools &&
+            context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED
+        if (missing) {
+            afterPhonePermission = action
+            phonePermission.launch(Manifest.permission.READ_PHONE_STATE)
+        } else {
+            action()
+        }
+    }
     // Builds the report off the main thread, then hands it to [deliver]. It never throws: a failure is the report.
     val runDiagnostics: ((android.content.Context, String) -> Unit) -> Unit = { deliver ->
-        if (!collecting) {
-            collecting = true
-            scope.launch {
-                val report = try {
-                    DiagnosticsCollector.collect(context, subscriptions, subscription?.subscriptionId)
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Throwable) {
-                    "Pixel IMS 5G diagnostics could not be built: ${DiagnosticsReport.brief(error)}"
+        withPhonePermission {
+            if (!collecting) {
+                collecting = true
+                scope.launch {
+                    val report = try {
+                        DiagnosticsCollector.collect(context, subscriptions, subscription?.subscriptionId)
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Throwable) {
+                        "Pixel IMS 5G diagnostics could not be built: ${DiagnosticsReport.brief(error)}"
+                    }
+                    collecting = false
+                    deliver(context, report)
                 }
-                collecting = false
-                deliver(context, report)
             }
         }
     }
