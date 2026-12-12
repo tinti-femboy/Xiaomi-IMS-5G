@@ -3,6 +3,9 @@ package dev.local.hotelcast;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
 import android.net.Uri;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
@@ -22,6 +25,12 @@ import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.TextView;
 
+import java.net.Inet4Address;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Locale;
@@ -272,6 +281,130 @@ public class MainActivity extends Activity implements CastClient.Listener {
 
     // ------------------------------------------------------------------ discovery (mDNS)
 
+    private void addDevice(Device d) {
+        for (int i = 0; i < devices.size(); i++) {
+            if (devices.get(i).host.equals(d.host)) {
+                if (d.name.indexOf("Cast device") != 0 && devices.get(i).name.indexOf("Cast device") == 0) {
+                    devices.set(i, d);
+                    adapter.notifyDataSetChanged();
+                }
+                return;
+            }
+        }
+        devices.add(d);
+        adapter.notifyDataSetChanged();
+        setStatus("Found " + devices.size() + " TV(s)");
+    }
+
+    private int scanGeneration;
+    private ExecutorService scanPool;
+
+    /** Fallback discovery: probe every address in the local subnet for an open Cast port (8009). */
+    private void scanSubnet() {
+        final int gen = ++scanGeneration;
+        if (scanPool != null) {
+            scanPool.shutdownNow();
+        }
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        LinkProperties lp = cm.getLinkProperties(cm.getActiveNetwork());
+        int ip = 0;
+        int prefix = 24;
+        if (lp != null) {
+            for (LinkAddress la : lp.getLinkAddresses()) {
+                if (la.getAddress() instanceof Inet4Address) {
+                    byte[] a = la.getAddress().getAddress();
+                    ip = ((a[0] & 0xFF) << 24) | ((a[1] & 0xFF) << 16) | ((a[2] & 0xFF) << 8) | (a[3] & 0xFF);
+                    prefix = la.getPrefixLength();
+                }
+            }
+        }
+        if (ip == 0) {
+            setStatus("No Wi-Fi IPv4 address found. Are you connected to the hotel Wi-Fi?");
+            return;
+        }
+        if (prefix < 22) {
+            prefix = 22; // cap the sweep at ~1000 addresses around the phone
+        }
+        if (prefix > 24) {
+            prefix = 24;
+        }
+        final int mask = prefix == 0 ? 0 : (-1 << (32 - prefix));
+        final int first = (ip & mask) + 1;
+        final int last = (ip & mask) + (~mask) - 1;
+        final String phone = ipStr(ip) + "/" + prefix;
+        final int total = last - first + 1;
+        final AtomicInteger done = new AtomicInteger();
+        final AtomicInteger found = new AtomicInteger();
+        final ExecutorService pool = Executors.newFixedThreadPool(64);
+        scanPool = pool;
+        setStatus("Phone " + phone + " - probing " + total + " addresses…");
+        for (int a = first; a <= last; a++) {
+            final int addr = a;
+            if (addr == ip) {
+                done.incrementAndGet();
+                continue;
+            }
+            pool.execute(() -> {
+                String host = ipStr(addr);
+                boolean open = false;
+                try (Socket sk = new Socket()) {
+                    sk.connect(new InetSocketAddress(host, 8009), 600);
+                    open = true;
+                } catch (Exception ignored) {
+                    // Closed or filtered.
+                }
+                final String name = open ? friendlyName(host) : null;
+                int n = done.incrementAndGet();
+                if (open) {
+                    found.incrementAndGet();
+                }
+                runOnUiThread(() -> {
+                    if (gen != scanGeneration) {
+                        return;
+                    }
+                    if (name != null) {
+                        addDevice(new Device(name, host, 8009));
+                    }
+                    if (n >= total && devices.isEmpty()) {
+                        setStatus("No TV found on " + phone + ". The hotel network may hide TVs from guests; "
+                                + "try the TV's IP address (often shown in the TV's cast/settings screen).");
+                    }
+                });
+            });
+        }
+    }
+
+    private static String ipStr(int ip) {
+        return ((ip >>> 24) & 0xFF) + "." + ((ip >>> 16) & 0xFF) + "." + ((ip >>> 8) & 0xFF) + "." + (ip & 0xFF);
+    }
+
+    /** Asks the Chromecast's plain-HTTP info endpoint for its name; falls back to a generic label. */
+    private static String friendlyName(String host) {
+        try (Socket sk = new Socket()) {
+            sk.connect(new InetSocketAddress(host, 8008), 800);
+            sk.setSoTimeout(1500);
+            sk.getOutputStream().write(("GET /setup/eureka_info?params=name HTTP/1.0\r\nHost: " + host
+                    + "\r\n\r\n").getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[2048];
+            int n;
+            while ((n = sk.getInputStream().read(buf)) > 0 && bo.size() < 16384) {
+                bo.write(buf, 0, n);
+            }
+            String body = bo.toString("UTF-8");
+            int i = body.indexOf("\"name\":\"");
+            if (i >= 0) {
+                int e = body.indexOf('"', i + 8);
+                if (e > i) {
+                    return body.substring(i + 8, e);
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall through.
+        }
+        return "Cast device";
+    }
+
     private void startScan() {
         stopScan();
         devices.clear();
@@ -291,7 +424,7 @@ public class MainActivity extends Activity implements CastClient.Listener {
 
             @Override
             public void onDiscoveryStarted(String type) {
-                runOnUiThread(() -> setStatus("Scanning for TVs…"));
+                // Status is set by the subnet scan, which starts right after this call.
             }
 
             @Override
@@ -323,6 +456,7 @@ public class MainActivity extends Activity implements CastClient.Listener {
         } catch (Exception e) {
             setStatus("Scan failed: " + e.getMessage());
         }
+        scanSubnet();
     }
 
     private void stopScan() {
@@ -365,9 +499,7 @@ public class MainActivity extends Activity implements CastClient.Listener {
                     }
                     final Device d = new Device(name, i.getHost().getHostAddress(), i.getPort() > 0 ? i.getPort() : 8009);
                     runOnUiThread(() -> {
-                        devices.add(d);
-                        adapter.notifyDataSetChanged();
-                        setStatus("Found " + devices.size() + " TV(s)");
+                        addDevice(d);
                         resolving = false;
                         resolveNext();
                     });
