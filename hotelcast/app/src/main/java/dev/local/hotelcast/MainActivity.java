@@ -107,7 +107,7 @@ public class MainActivity extends Activity implements CastClient.Listener {
         multicastLock = wm.createMulticastLock("hotelcast-mdns");
         multicastLock.setReferenceCounted(false);
         wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "hotelcast");
-        startScan();
+        startScan(false);
     }
 
     @Override
@@ -164,7 +164,8 @@ public class MainActivity extends Activity implements CastClient.Listener {
         adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, devices);
         deviceSpinner.setAdapter(adapter);
         root.addView(deviceSpinner);
-        root.addView(button("Scan for TVs", v -> startScan()));
+        root.addView(button("Scan for TVs", v -> startScan(false)));
+        root.addView(button("Deep scan (whole Wi-Fi subnet, about 1-2 min)", v -> startScan(true)));
         manualIp = new EditText(this);
         manualIp.setHint("or enter the TV's IP address");
         manualIp.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
@@ -417,12 +418,18 @@ public class MainActivity extends Activity implements CastClient.Listener {
         t.start();
     }
 
-    /** Fallback discovery: probe nearby addresses for an open Cast port (8009). */
-    private void scanSubnet(LinkProperties lp) {
+    private java.util.concurrent.atomic.AtomicBoolean scanCancel = new java.util.concurrent.atomic.AtomicBoolean();
+
+    /**
+     * Fallback discovery: probe addresses for an open Cast port (8009).
+     * Quick: up to 4096 addresses around the phone plus the gateway's /24.
+     * Deep: the phone's whole Wi-Fi subnet (capped at 65536 addresses).
+     */
+    private void scanSubnet(LinkProperties lp, boolean deep) {
         final int gen = ++scanGeneration;
-        if (scanPool != null) {
-            scanPool.shutdownNow();
-        }
+        scanCancel.set(true);
+        final java.util.concurrent.atomic.AtomicBoolean cancel = new java.util.concurrent.atomic.AtomicBoolean();
+        scanCancel = cancel;
         int ip = 0;
         int prefix = 24;
         if (lp != null) {
@@ -440,9 +447,7 @@ public class MainActivity extends Activity implements CastClient.Listener {
         final List<Integer> hosts = new ArrayList<>();
         HashSet<Integer> seen = new HashSet<>();
         seen.add(ip);
-        // Own subnet, capped at /20 (about 4000 addresses).
-        addRange(hosts, seen, ip, Math.min(Math.max(prefix, 20), 30));
-        // The /24 around the gateway and DNS servers: hotel cast controllers and TVs often live there.
+        addRange(hosts, seen, ip, Math.min(Math.max(prefix, deep ? 16 : 20), 30));
         List<InetAddress> extra = gateways(lp);
         extra.addAll(lp.getDnsServers());
         for (InetAddress a : extra) {
@@ -452,50 +457,48 @@ public class MainActivity extends Activity implements CastClient.Listener {
         }
         final String phone = ipStr(ip) + "/" + prefix;
         final int total = hosts.size();
-        final AtomicInteger done = new AtomicInteger();
-        final AtomicInteger open = new AtomicInteger();
-        final ExecutorService pool = Executors.newFixedThreadPool(128);
-        scanPool = pool;
-        log("Probing " + total + " addresses for the Cast port 8009…");
+        log((deep ? "Deep scan: probing " : "Probing ") + total + " addresses for the Cast port 8009…");
         setStatus("Phone " + phone + " - probing " + total + " addresses…");
-        for (final int addr : hosts) {
-            pool.execute(() -> {
-                String host = ipStr(addr);
-                boolean isOpen = false;
-                try (Socket sk = new Socket()) {
-                    sk.connect(new InetSocketAddress(host, 8009), 500);
-                    isOpen = true;
-                } catch (Exception ignored) {
-                    // Closed or filtered.
-                }
-                final String name = isOpen ? friendlyName(host) : null;
-                if (isOpen) {
-                    open.incrementAndGet();
-                    log("Cast port open on " + host + " (" + name + ")");
-                }
-                final int n = done.incrementAndGet();
-                if (name == null && n != total && n % 256 != 0) {
-                    return;
-                }
-                runOnUiThread(() -> {
-                    if (gen != scanGeneration) {
-                        return;
+        Thread t = new Thread(() -> {
+            int open;
+            try {
+                open = PortProbe.run(hosts, 8009, 512, 800, cancel, new PortProbe.Callback() {
+                    @Override
+                    public void onOpen(final String host) {
+                        new Thread(() -> {
+                            final String name = friendlyName(host);
+                            log("Cast port open on " + host + " (" + name + ")");
+                            runOnUiThread(() -> addDevice(new Device(name, host, 8009)));
+                        }).start();
                     }
-                    if (name != null) {
-                        addDevice(new Device(name, host, 8009));
-                    }
-                    if (n == total) {
-                        log("Port probe finished: " + open.get() + " Cast device(s)");
-                        if (devices.isEmpty()) {
-                            setStatus("No TV found from " + phone + ". Tap Copy log and send it.");
-                        }
-                    } else if (devices.isEmpty()) {
-                        setStatus("Phone " + phone + " - probed " + n + "/" + total + "…");
+
+                    @Override
+                    public void onProgress(final int done, final int all) {
+                        runOnUiThread(() -> {
+                            if (gen == scanGeneration && devices.isEmpty() && done < all) {
+                                setStatus("Phone " + phone + " - probed " + done + "/" + all + "…");
+                            }
+                        });
                     }
                 });
+            } catch (Exception e) {
+                log("Port probe error: " + e);
+                return;
+            }
+            if (cancel.get()) {
+                return;
+            }
+            final int found = open;
+            log("Port probe finished: " + found + " Cast device(s)");
+            runOnUiThread(() -> {
+                if (gen == scanGeneration && devices.isEmpty()) {
+                    setStatus("No TV found from " + phone + (deep ? "" : ". Try Deep scan.")
+                            + " Tap Copy log and send it.");
+                }
             });
-        }
-        pool.shutdown();
+        }, "port-probe");
+        t.setDaemon(true);
+        t.start();
     }
 
     private static String ipStr(int ip) {
@@ -529,7 +532,7 @@ public class MainActivity extends Activity implements CastClient.Listener {
         return "Cast device";
     }
 
-    private void startScan() {
+    private void startScan(boolean deep) {
         stopScan();
         final LinkProperties lp = bindToWifi();
         devices.clear();
@@ -583,7 +586,7 @@ public class MainActivity extends Activity implements CastClient.Listener {
             log("Android mDNS discovery error: " + e);
         }
         rawMdns(lp);
-        scanSubnet(lp);
+        scanSubnet(lp, deep);
     }
 
     private void stopScan() {
