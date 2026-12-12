@@ -6,6 +6,9 @@ import android.content.Intent;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.RouteInfo;
 import android.net.Uri;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
@@ -26,6 +29,9 @@ import android.widget.Spinner;
 import android.widget.TextView;
 
 import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.util.HashSet;
+import java.util.List;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.concurrent.ExecutorService;
@@ -262,6 +268,19 @@ public class MainActivity extends Activity implements CastClient.Listener {
         });
         root.addView(muteBtn);
 
+        root.addView(heading("Log"));
+        root.addView(button("Copy log", v -> {
+            android.content.ClipboardManager cb =
+                    (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            cb.setPrimaryClip(android.content.ClipData.newPlainText("HotelCast log", logBuf.toString()));
+            setStatus("Log copied");
+        }));
+        logView = new TextView(this);
+        logView.setTextSize(11);
+        logView.setTypeface(android.graphics.Typeface.MONOSPACE);
+        logView.setTextIsSelectable(true);
+        root.addView(logView);
+
         ScrollView sv = new ScrollView(this);
         sv.addView(root);
         setContentView(sv);
@@ -298,65 +317,165 @@ public class MainActivity extends Activity implements CastClient.Listener {
 
     private int scanGeneration;
     private ExecutorService scanPool;
+    private TextView logView;
+    private final StringBuilder logBuf = new StringBuilder();
 
-    /** Fallback discovery: probe every address in the local subnet for an open Cast port (8009). */
-    private void scanSubnet() {
+    private void log(final String line) {
+        runOnUiThread(() -> {
+            String t = new java.text.SimpleDateFormat("HH:mm:ss", Locale.US).format(new java.util.Date());
+            logBuf.append(t).append("  ").append(line).append('\n');
+            if (logBuf.length() > 30000) {
+                logBuf.delete(0, logBuf.length() - 30000);
+            }
+            if (logView != null) {
+                logView.setText(logBuf);
+            }
+        });
+    }
+
+    /**
+     * Hotel Wi-Fi often has no validated internet, so Android keeps mobile data as the default
+     * network and this app's LAN traffic would leave over mobile data. Pin the app to Wi-Fi.
+     */
+    @SuppressWarnings("deprecation")
+    private LinkProperties bindToWifi() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        Network wifi = null;
+        for (Network n : cm.getAllNetworks()) {
+            NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+            if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                wifi = n;
+                break;
+            }
+        }
+        if (wifi == null) {
+            log("No Wi-Fi network found. Connect to the hotel Wi-Fi.");
+            return null;
+        }
+        boolean bound = cm.bindProcessToNetwork(wifi);
+        boolean isDefault = wifi.equals(cm.getActiveNetwork());
+        log("App pinned to Wi-Fi: " + bound + (isDefault ? "" : " (mobile data was the default network)"));
+        LinkProperties lp = cm.getLinkProperties(wifi);
+        if (lp != null) {
+            log("Wi-Fi address: " + lp.getLinkAddresses());
+            log("Gateway: " + gateways(lp) + "  DNS: " + lp.getDnsServers());
+        }
+        return lp;
+    }
+
+    private static List<InetAddress> gateways(LinkProperties lp) {
+        List<InetAddress> out = new ArrayList<>();
+        for (RouteInfo r : lp.getRoutes()) {
+            InetAddress g = r.getGateway();
+            if (g instanceof Inet4Address && !g.isAnyLocalAddress() && !out.contains(g)) {
+                out.add(g);
+            }
+        }
+        return out;
+    }
+
+    private static int toInt(InetAddress a) {
+        byte[] b = a.getAddress();
+        return ((b[0] & 0xFF) << 24) | ((b[1] & 0xFF) << 16) | ((b[2] & 0xFF) << 8) | (b[3] & 0xFF);
+    }
+
+    private static void addRange(List<Integer> hosts, HashSet<Integer> seen, int ip, int prefix) {
+        int mask = -1 << (32 - prefix);
+        int first = (ip & mask) + 1;
+        int last = (ip & mask) + (~mask) - 1;
+        for (int a = first; a <= last; a++) {
+            if (seen.add(a)) {
+                hosts.add(a);
+            }
+        }
+    }
+
+    /** Asks the hotel mDNS gateway / TV directly, with our own mDNS query. */
+    private void rawMdns(LinkProperties lp) {
+        final List<InetAddress> targets = new ArrayList<>();
+        if (lp != null) {
+            targets.addAll(gateways(lp));
+            for (InetAddress d : lp.getDnsServers()) {
+                if (d instanceof Inet4Address && !targets.contains(d)) {
+                    targets.add(d);
+                }
+            }
+        }
+        Thread t = new Thread(() -> RawMdns.query(targets, 4000, new RawMdns.Callback() {
+            @Override
+            public void onDevice(String name, String host, int port) {
+                log("mDNS found " + name + " at " + host + ":" + port);
+                runOnUiThread(() -> addDevice(new Device(name, host, port)));
+            }
+
+            @Override
+            public void onLog(String line) {
+                log(line);
+            }
+        }), "raw-mdns");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** Fallback discovery: probe nearby addresses for an open Cast port (8009). */
+    private void scanSubnet(LinkProperties lp) {
         final int gen = ++scanGeneration;
         if (scanPool != null) {
             scanPool.shutdownNow();
         }
-        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-        LinkProperties lp = cm.getLinkProperties(cm.getActiveNetwork());
         int ip = 0;
         int prefix = 24;
         if (lp != null) {
             for (LinkAddress la : lp.getLinkAddresses()) {
                 if (la.getAddress() instanceof Inet4Address) {
-                    byte[] a = la.getAddress().getAddress();
-                    ip = ((a[0] & 0xFF) << 24) | ((a[1] & 0xFF) << 16) | ((a[2] & 0xFF) << 8) | (a[3] & 0xFF);
+                    ip = toInt(la.getAddress());
                     prefix = la.getPrefixLength();
                 }
             }
         }
         if (ip == 0) {
-            setStatus("No Wi-Fi IPv4 address found. Are you connected to the hotel Wi-Fi?");
+            setStatus("No Wi-Fi IPv4 address. Are you connected to the hotel Wi-Fi?");
             return;
         }
-        if (prefix < 22) {
-            prefix = 22; // cap the sweep at ~1000 addresses around the phone
-        }
-        if (prefix > 24) {
-            prefix = 24;
-        }
-        final int mask = prefix == 0 ? 0 : (-1 << (32 - prefix));
-        final int first = (ip & mask) + 1;
-        final int last = (ip & mask) + (~mask) - 1;
-        final String phone = ipStr(ip) + "/" + prefix;
-        final int total = last - first + 1;
-        final AtomicInteger done = new AtomicInteger();
-        final AtomicInteger found = new AtomicInteger();
-        final ExecutorService pool = Executors.newFixedThreadPool(64);
-        scanPool = pool;
-        setStatus("Phone " + phone + " - probing " + total + " addresses…");
-        for (int a = first; a <= last; a++) {
-            final int addr = a;
-            if (addr == ip) {
-                done.incrementAndGet();
-                continue;
+        final List<Integer> hosts = new ArrayList<>();
+        HashSet<Integer> seen = new HashSet<>();
+        seen.add(ip);
+        // Own subnet, capped at /20 (about 4000 addresses).
+        addRange(hosts, seen, ip, Math.min(Math.max(prefix, 20), 30));
+        // The /24 around the gateway and DNS servers: hotel cast controllers and TVs often live there.
+        List<InetAddress> extra = gateways(lp);
+        extra.addAll(lp.getDnsServers());
+        for (InetAddress a : extra) {
+            if (a instanceof Inet4Address) {
+                addRange(hosts, seen, toInt(a), 24);
             }
+        }
+        final String phone = ipStr(ip) + "/" + prefix;
+        final int total = hosts.size();
+        final AtomicInteger done = new AtomicInteger();
+        final AtomicInteger open = new AtomicInteger();
+        final ExecutorService pool = Executors.newFixedThreadPool(128);
+        scanPool = pool;
+        log("Probing " + total + " addresses for the Cast port 8009…");
+        setStatus("Phone " + phone + " - probing " + total + " addresses…");
+        for (final int addr : hosts) {
             pool.execute(() -> {
                 String host = ipStr(addr);
-                boolean open = false;
+                boolean isOpen = false;
                 try (Socket sk = new Socket()) {
-                    sk.connect(new InetSocketAddress(host, 8009), 600);
-                    open = true;
+                    sk.connect(new InetSocketAddress(host, 8009), 500);
+                    isOpen = true;
                 } catch (Exception ignored) {
                     // Closed or filtered.
                 }
-                final String name = open ? friendlyName(host) : null;
-                int n = done.incrementAndGet();
-                if (open) {
-                    found.incrementAndGet();
+                final String name = isOpen ? friendlyName(host) : null;
+                if (isOpen) {
+                    open.incrementAndGet();
+                    log("Cast port open on " + host + " (" + name + ")");
+                }
+                final int n = done.incrementAndGet();
+                if (name == null && n != total && n % 256 != 0) {
+                    return;
                 }
                 runOnUiThread(() -> {
                     if (gen != scanGeneration) {
@@ -365,13 +484,18 @@ public class MainActivity extends Activity implements CastClient.Listener {
                     if (name != null) {
                         addDevice(new Device(name, host, 8009));
                     }
-                    if (n >= total && devices.isEmpty()) {
-                        setStatus("No TV found on " + phone + ". The hotel network may hide TVs from guests; "
-                                + "try the TV's IP address (often shown in the TV's cast/settings screen).");
+                    if (n == total) {
+                        log("Port probe finished: " + open.get() + " Cast device(s)");
+                        if (devices.isEmpty()) {
+                            setStatus("No TV found from " + phone + ". Tap Copy log and send it.");
+                        }
+                    } else if (devices.isEmpty()) {
+                        setStatus("Phone " + phone + " - probed " + n + "/" + total + "…");
                     }
                 });
             });
         }
+        pool.shutdown();
     }
 
     private static String ipStr(int ip) {
@@ -407,6 +531,7 @@ public class MainActivity extends Activity implements CastClient.Listener {
 
     private void startScan() {
         stopScan();
+        final LinkProperties lp = bindToWifi();
         devices.clear();
         adapter.notifyDataSetChanged();
         resolveQueue.clear();
@@ -415,7 +540,7 @@ public class MainActivity extends Activity implements CastClient.Listener {
         discovery = new NsdManager.DiscoveryListener() {
             @Override
             public void onStartDiscoveryFailed(String type, int err) {
-                runOnUiThread(() -> setStatus("Scan failed (" + err + "). Enter the TV IP instead."));
+                log("Android mDNS discovery failed to start (error " + err + ")");
             }
 
             @Override
@@ -433,6 +558,7 @@ public class MainActivity extends Activity implements CastClient.Listener {
 
             @Override
             public void onServiceFound(NsdServiceInfo info) {
+                log("Android mDNS saw: " + info.getServiceName());
                 runOnUiThread(() -> {
                     resolveQueue.add(info);
                     resolveNext();
@@ -454,9 +580,10 @@ public class MainActivity extends Activity implements CastClient.Listener {
         try {
             nsd.discoverServices("_googlecast._tcp", NsdManager.PROTOCOL_DNS_SD, discovery);
         } catch (Exception e) {
-            setStatus("Scan failed: " + e.getMessage());
+            log("Android mDNS discovery error: " + e);
         }
-        scanSubnet();
+        rawMdns(lp);
+        scanSubnet(lp);
     }
 
     private void stopScan() {
@@ -484,6 +611,7 @@ public class MainActivity extends Activity implements CastClient.Listener {
             nsd.resolveService(info, new NsdManager.ResolveListener() {
                 @Override
                 public void onResolveFailed(NsdServiceInfo i, int err) {
+                    log("Could not resolve " + i.getServiceName() + " (error " + err + ")");
                     runOnUiThread(() -> {
                         resolving = false;
                         resolveNext();
@@ -498,6 +626,7 @@ public class MainActivity extends Activity implements CastClient.Listener {
                         name = new String(attrs.get("fn"), java.nio.charset.StandardCharsets.UTF_8);
                     }
                     final Device d = new Device(name, i.getHost().getHostAddress(), i.getPort() > 0 ? i.getPort() : 8009);
+                    log("Android mDNS resolved " + d.name + " at " + d.host + ":" + d.port);
                     runOnUiThread(() -> {
                         addDevice(d);
                         resolving = false;
@@ -533,6 +662,7 @@ public class MainActivity extends Activity implements CastClient.Listener {
         }
         disconnect();
         setStatus("Connecting to " + host + "…");
+        log("Connecting to " + host + ":8009");
         afterConnect = action;
         client = new CastClient(host, 8009, this);
         client.connect();
@@ -654,6 +784,7 @@ public class MainActivity extends Activity implements CastClient.Listener {
     @Override
     public void onConnected(String ip) {
         localIp = ip;
+        log("Connected. This phone's address as seen by the TV: " + ip);
         setStatus("Connected to " + client.host());
         if (afterConnect != null) {
             Runnable r = afterConnect;
@@ -691,11 +822,13 @@ public class MainActivity extends Activity implements CastClient.Listener {
 
     @Override
     public void onMessage(String info) {
+        log(info);
         setStatus(info);
     }
 
     @Override
     public void onDisconnected(String why) {
+        log("Disconnected: " + why);
         setStatus("Disconnected: " + why);
         client = null;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
